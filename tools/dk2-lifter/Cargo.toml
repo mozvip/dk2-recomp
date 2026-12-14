@@ -1,0 +1,7 @@
+[package]
+name = "dk2-lifter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced-x86 = { version = "1.21", features = ["std", "decoder", "instr_info", "fast_fmt"] }

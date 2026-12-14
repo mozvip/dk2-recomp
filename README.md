@@ -1,0 +1,130 @@
+# dk2-recomp
+
+Static x86-32-to-C11 recompiler and native Linux SDL2 / OpenGL / Vulkan runtime for **Dungeon Keeper 2** (`DKII.EXE`).
+
+> **Note:** No copyrighted game assets or lifted game code are included in this repository. You must provide your own copy of Dungeon Keeper 2 (`DKII.EXE` and `Data/`).
+
+---
+
+## Features & Modern Enhancements
+
+### Vulkan & OpenGL Backends
+- **Native Vulkan Renderer** (`--vulkan` or `DK2_RENDERER=vulkan`):
+  - Full Vulkan 1.1+ graphics pipeline with GLSL 450 shaders (`runtime/shaders/dk2.vert`, `runtime/shaders/dk2.frag`) compiled to SPIR-V via `glslc`.
+  - **Two-pass + Post-Processing architecture**: Pass 1 renders the 3D dungeon to an offscreen `R16G16B16A16_SFLOAT` HDR target with hardware **4× MSAA** (`g_rp_3d`), followed by optional **half-res SSAO** (16-tap Vogel-disk + depth-aware bilateral blur) and **quarter-res HDR Bloom** (soft-knee bright-pass + dual-radius Gaussian blur for torches, lava, and spells). Pass 2 composites the 3D scene, 2D HUD, movies, and Dear ImGui overlay at native 1× resolution (`g_rp_hud`) so UI text and cursors stay razor-sharp.
+  - **16× Anisotropic Filtering** on all texture samplers (automatically capped to GPU limits) + hardware GPU mipmap generation (`vkCmdBlitImage`).
+  - Persistently mapped per-frame vertex buffers and cached graphics pipelines keyed by D3D blend/depth/topology state.
+- **OpenGL Backend** (default, or `--opengl`):
+  - SDL2/OpenGL renderer with **4× MSAA** (with automatic 1× fallback), **16× Anisotropic Filtering** (`GL_TEXTURE_MAX_ANISOTROPY_EXT`), and full box-filtered mipmap pyramids.
+- Both backends support `DK2_MSAA=1|2|4|8` and `DK2_ANISO=1..16`.
+
+### Widescreen & Ultrawide Support
+- **True Hor+ 3D FOV**: Expands horizontal field of view on 16:9 / 21:9 displays instead of original 4:3 Vert- cropping (live-toggleable in the `F10` menu).
+- **Centered 4:3 HUD**: Keeps menus, panels, tooltips, and save/load overlays properly proportioned without stretching, with aspect-correct mouse & pickaxe tile picking.
+- **Auto-scaled Cursor**: Scales the Keeper hand cursor cleanly on high-DPI / high-resolution displays (capped at 1.5× by default, or custom `0.5×–4.0×`).
+- **Fullscreen Toggle**: Press `F11` at any time (or launch with `DK2_FULLSCREEN=1`).
+- **3D Animated Main Menu** (`-FE3D`) enabled by default (`DK2_FE2D=1` to force the 2D static fallback).
+
+### Modern Camera & Controls
+- **MMB Drag Rotation**: Middle-mouse-button drag for smooth yaw + pitch camera rotation.
+- **RMB Drag Panning**: Right-mouse-button drag panning.
+- **Mouse Wheel Zoom**: Smooth camera zoom in/out.
+- **Frame-Rate-Independent Keyboard Panning**: WASD / Arrow keys (and Q/E rotation) normalized across arbitrary frame rates while still respecting the in-game *Options → Scroll Speed* slider.
+- **Border Scroll Toggle**: Screen-edge mouse scrolling disabled by default so windowed/multi-monitor play feels natural (re-enableable in `F10`).
+
+### In-Game Overlay & Telemetry (`F10`)
+- Dear ImGui menu rendered natively in both OpenGL and Vulkan:
+  - Live toggles for Hor+ FOV, FPS limiter (30–240 FPS), cursor scale, fullscreen, camera sensitivities, master volume/mute, and texture replacement/dumping.
+  - Optional compact FPS / frame-time HUD when closed (`DK2_FPS_HUD=1`).
+  - Performance & Stats tab with frame-time graphs and per-stage breakdown (game CPU, D3D draw, framebuffer upload, swap).
+
+### HD Texture Replacement & ComfyUI Upscaler
+- **Hash-Based Dump & Replace** (`runtime/src/tex_replace.c`):
+  - Computes a fast 64-bit FNV-1a hash of each decoded RGBA8888 3D texture before GPU upload (works identically in both OpenGL and Vulkan).
+  - **Dump**: Enable `DK2_DUMP_TEXTURES=1` or toggle *Dump Textures to PNG* in `F10` to save unique textures to `textures/dump/<16-hex-hash>_<W>x<H>.png`.
+  - **Replace**: Drop edited or HD-upscaled PNGs (up to 4096×4096, arbitrary resolution with automatic mipmaps) into `textures/replace/` (subfolders supported; filenames must start with the 16-hex-digit hash followed by `.`, `_`, or `-`).
+  - Live **Rescan Replacement Folder** button and counters in `F10`.
+- **Reusable ComfyUI Batch Upscaler** (`tools/upscale_textures.py` + `tools/comfy_upscale_workflow.json`):
+  - Connects to a local ComfyUI instance (`http://127.0.0.1:8188`) using `4x_NMKD-Superscale-SP_178000_G.pth` (or `RealESRGAN_x4plus.safetensors` / any installed upscale model).
+  - Automatically skips blank textures, partially filled atlas pages, and dynamically packed/animated atlas pages (sharing identical 64×64 quadrants).
+  - Preserves alpha channels cleanly via edge-RGB bleeding before neural upscaling + Lanczos alpha upscaling.
+
+### Native Audio & Cinematics
+- **Native SDL2 Audio Mixer** (`runtime/src/win32_audio.c`): HLE for `QMIXER.dll` with seamless mid-chunk buffer refills, continuous-phase linear-interpolated resampling, and soft-clipping to prevent crackles and distortion.
+- **Native Movie Playback** (`runtime/src/win32_movie.c`): Decodes and plays original EA TGQ/TQI cinematics (`BullfrogIntro.tgq`, `INTRO.TGQ`, campaign briefings) directly via FFmpeg + SDL2 (pass `-nomovies` or `DK2_NOMOVIES=1` to skip).
+
+---
+
+## Architecture
+
+- **`tools/dk2-lifter/`** (Rust + `iced-x86`):
+  - Parses `DKII.EXE` (PE32 sections `.text`, `cseg`, `.rdata`, `.data`, imports/IAT).
+  - Discovers reachable functions from the entry point (`0x00638440`), recursive direct `call` targets, `.rdata` vtable/function pointers, and MSVC prologue patterns.
+  - Lifts x86-32 instructions into chunked portable C11 files in `generated/`, with a binary-searched guest-VA → host-function dispatch table for indirect `call`/`jmp` and Win32 IAT trampolines.
+- **`runtime/`** (C11 / C++17 + SDL2 + OpenGL + Vulkan + FFmpeg + libpng):
+  - Flat 1 GB demand-paged 32-bit guest address space matching `0x00400000` PE image layout.
+  - Win32 HLE layer covering `KERNEL32`, `USER32`, `GDI32`, `ADVAPI32`, `ole32`, `DDRAW`, `DINPUT`, `DSOUND`, `WINMM`, `QMIXER`, `IMM32`, `WSOCK32`, and `weanetr`.
+
+---
+
+## Building & Running
+
+### Dependencies (Linux)
+- Rust toolchain (`cargo`)
+- `cmake` (≥ 3.20), `ninja`, `clang` (or `gcc`)
+- Development packages: `sdl2`, `opengl`, `vulkan` + `glslc`, `ffmpeg` (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`), `libpng`
+
+### Quick Start
+
+```bash
+# 1. Lift DKII.EXE into generated/ C sources
+cd tools/dk2-lifter
+cargo run --release -- \
+  --input "/path/to/Dungeon Keeper 2/DKII.EXE" \
+  --out ../../generated
+
+# 2. Configure & build the native Linux binary
+cd ../..
+cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j$(nproc)
+
+# 3. Run (Vulkan backend recommended)
+./build/dk2_recomp --vulkan --game-dir "/path/to/Dungeon Keeper 2"
+```
+
+---
+
+## Command-Line Options & Environment Variables
+
+| Option / Env Var | Default | Description |
+|---|---|---|
+| `--game-dir <path>` | — | Path to your Dungeon Keeper 2 installation directory |
+| `--vulkan` / `DK2_RENDERER=vulkan` | OpenGL | Use the native Vulkan renderer |
+| `--opengl` | — | Force the OpenGL renderer |
+| `-nomovies` / `DK2_NOMOVIES=1` | Movies on | Skip intro / briefing cinematics |
+| `DK2_FE2D=1` | 3D menu | Force the 2D static main menu instead of `-FE3D` |
+| `DK2_FULLSCREEN=1` | Windowed | Start in borderless fullscreen (`F11` toggles live) |
+| `DK2_MSAA=1\|2\|4\|8` | `4` | MSAA sample count for 3D rendering |
+| `DK2_ANISO=1..16` | `16` | Maximum anisotropic filtering level |
+| `DK2_SSAO=0\|1` | `1` | Enable/disable Vulkan SSAO (live-tunable in `F10`) |
+| `DK2_BLOOM=0\|1` | `1` | Enable/disable Vulkan HDR Bloom (live-tunable in `F10`) |
+| `DK2_FPS_LIMIT=<n>` | `60` | Target FPS cap (`0` to disable) |
+| `DK2_FPS_HUD=1` | `0` | Show compact FPS HUD when `F10` menu is closed |
+| `DK2_NO_AUDIO=1` | Audio on | Mute / disable audio output |
+| `DK2_TEX_DIR=<path>` | `./textures` | Base directory for `dump/` and `replace/` texture folders |
+| `DK2_DUMP_TEXTURES=1` | `0` | Dump unique 3D textures to `<tex_dir>/dump/` |
+| `DK2_REPLACE_TEXTURES=0` | `1` | Disable texture replacement loading |
+
+### Upscaling Dumped Textures with ComfyUI
+
+```bash
+# 1. Play with texture dumping enabled (or toggle in F10)
+DK2_DUMP_TEXTURES=1 ./build/dk2_recomp --vulkan --game-dir "/path/to/Dungeon Keeper 2"
+
+# 2. Upscale all static textures via local ComfyUI (http://127.0.0.1:8188)
+python3 tools/upscale_textures.py
+
+# Optional flags:
+python3 tools/upscale_textures.py --dry-run
+python3 tools/upscale_textures.py --model RealESRGAN_x4plus.safetensors --target-scale 2
+```

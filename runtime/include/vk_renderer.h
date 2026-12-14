@@ -1,0 +1,96 @@
+#ifndef DK2_VK_RENDERER_H
+#define DK2_VK_RENDERER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct VkDk2Vertex {
+    float x, y, z, rhw;
+    float r, g, b, a;
+    float u, v;
+} VkDk2Vertex;
+
+typedef struct VkDk2DrawState {
+    uint32_t fb_w;
+    uint32_t fb_h;
+    uint32_t ptype;       /* 1=points, 2=lines, 3=line_strip, 4=tri_list, 5=tri_strip, 6=tri_fan */
+    bool     z_enable;
+    bool     z_write;
+    uint32_t z_func;
+    bool     alpha_blend;
+    uint32_t src_blend;
+    uint32_t dst_blend;
+    bool     alpha_test;
+    uint32_t alpha_func;
+    uint32_t alpha_ref;
+    bool     use_tex;
+    uint32_t tex_id;      /* 1-based handle returned by vk_renderer_upload_texture */
+    uint32_t addr_u;
+    uint32_t addr_v;
+    uint32_t color_op;
+    uint32_t color_arg1;
+    uint32_t color_arg2;
+    uint32_t alpha_op;
+    uint32_t alpha_arg1;
+    uint32_t alpha_arg2;
+    uint32_t tfactor;
+    bool     fog_enable;
+    uint32_t fog_color;
+    float    fog_start;
+    float    fog_end;
+} VkDk2DrawState;
+
+typedef struct VkHudBand {
+    uint32_t y0;
+    uint32_t y1;
+} VkHudBand;
+
+typedef struct VkImGuiInitInfo {
+    VkInstance       instance;
+    VkPhysicalDevice physical_device;
+    VkDevice         device;
+    uint32_t         queue_family;
+    VkQueue          queue;
+    VkDescriptorPool descriptor_pool;
+    VkRenderPass     render_pass;
+    uint32_t         min_image_count;
+    uint32_t         image_count;
+    const char      *gpu_name;
+    const char      *api_version;
+} VkImGuiInitInfo;
+
+/* Renderer selection: false = OpenGL 2.x (default), true = Vulkan */
+bool vk_renderer_is_enabled(void);
+void vk_renderer_set_enabled(bool enable);
+
+/* Lifecycle */
+bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h);
+void vk_renderer_shutdown(void);
+void vk_renderer_get_imgui_info(VkImGuiInitInfo *out);
+
+/* Texture management (returns 1-based handle, 0 on failure) */
+uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h,
+                                    const uint32_t *rgba, bool gen_mipmaps);
+
+/* Per-frame rendering */
+void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h);
+void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *verts, uint32_t vcnt);
+void vk_renderer_composite_hud(uint32_t fb_w, uint32_t fb_h, const uint32_t *rgba,
+                               const VkHudBand *bands, uint32_t band_count, bool overlay);
+
+/* Present the frame, optionally invoking an ImGui render callback inside the active render pass
+ * and optionally saving a PPM screenshot. */
+typedef void (*VkOverlayRenderFn)(VkCommandBuffer cmd, void *user_data);
+void vk_renderer_end_and_present(bool vsync, VkOverlayRenderFn overlay_cb, void *overlay_user,
+                                 const char *screenshot_ppm_path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DK2_VK_RENDERER_H */

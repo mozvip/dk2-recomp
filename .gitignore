@@ -1,0 +1,11 @@
+build/
+generated/
+textures/
+tools/dk2-lifter/target/
+*.log
+*.ppm
+*.sav
+*.SAV
+imgui.ini
+__pycache__/
+*.pyc
