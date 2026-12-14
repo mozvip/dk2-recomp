@@ -41,6 +41,8 @@ RecompConfig g_recomp_cfg = {
     /* vk_pbr_enabled        */ true,
     /* vk_pbr_bump           */ 1.15f,
     /* vk_pbr_spec           */ 0.65f,
+    /* vk_water_enabled      */ true,
+    /* vk_water_strength     */ 1.0f,
     /* show_fps_hud          */ false,
 };
 
@@ -135,6 +137,8 @@ static void reset_defaults(void) {
     g_recomp_cfg.vk_pbr_enabled        = true;
     g_recomp_cfg.vk_pbr_bump           = 1.15f;
     g_recomp_cfg.vk_pbr_spec           = 0.65f;
+    g_recomp_cfg.vk_water_enabled      = true;
+    g_recomp_cfg.vk_water_strength     = 1.0f;
 }
 
 extern "C" void recomp_config_init(void) {
@@ -168,6 +172,9 @@ extern "C" void recomp_config_init(void) {
     }
     if ((v = std::getenv("DK2_PBR")) && *v) {
         g_recomp_cfg.vk_pbr_enabled = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_WATER")) && *v) {
+        g_recomp_cfg.vk_water_enabled = (std::atoi(v) != 0);
     }
     if ((v = std::getenv("DK2_CURSOR_SCALE")) && *v) {
         float f = std::strtof(v, nullptr);
@@ -562,6 +569,13 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                             ImGui::SliderFloat("Bump Depth", &g_recomp_cfg.vk_pbr_bump, 0.0f, 2.5f, "%.2f");
                             ImGui::SetNextItemWidth(200.0f);
                             ImGui::SliderFloat("Specular Strength", &g_recomp_cfg.vk_pbr_spec, 0.0f, 2.0f, "%.2f");
+                            ImGui::Unindent(16.0f);
+                        }
+                        ImGui::Checkbox("Enhanced Animated Water", &g_recomp_cfg.vk_water_enabled);
+                        if (g_recomp_cfg.vk_water_enabled) {
+                            ImGui::Indent(16.0f);
+                            ImGui::SetNextItemWidth(200.0f);
+                            ImGui::SliderFloat("Water Shimmer", &g_recomp_cfg.vk_water_strength, 0.0f, 2.0f, "%.2f");
                             ImGui::Unindent(16.0f);
                         }
                         ImGui::Checkbox("Ambient Occlusion (SSAO)", &g_recomp_cfg.vk_ssao_enabled);

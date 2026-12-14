@@ -62,7 +62,8 @@ typedef struct {
     float    tfactor[4];
     float    fog_color[4];
     uint32_t state_bits[4];
-    float    pbr_params[4]; /* x=bump, y=spec, z=has_nrm, w=fb_aspect */
+    float    pbr_params[4];   /* x=bump, y=spec, z=has_nrm, w=fb_aspect */
+    float    water_params[4]; /* x=strength (0=off), y=time_sec, z=0, w=0 */
 } VkPushConstants;
 
 typedef struct {
@@ -1889,12 +1890,19 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                        ((st->alpha_func & 0xFu) << 4) |
                        ((st->alpha_ref  & 0xFFu) << 8);
     bool is_additive = st->alpha_blend && (st->dst_blend == 2u /* D3DBLEND_ONE */);
-    bool use_pbr = g_recomp_cfg.vk_pbr_enabled && !is_additive &&
+    bool is_water_cand = g_recomp_cfg.vk_water_enabled &&
+                         (g_recomp_cfg.vk_water_strength > 0.001f) &&
+                         st->use_tex && st->z_enable && !st->z_write &&
+                         st->alpha_blend && st->src_blend == 5u && st->dst_blend == 6u &&
+                         vcnt >= 3u;
+    bool use_pbr = g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_cand &&
                    tid > 0u && g_textures[tid].nrm_view != VK_NULL_HANDLE;
     pc.pbr_params[0] = use_pbr ? g_recomp_cfg.vk_pbr_bump : 0.0f;
     pc.pbr_params[1] = use_pbr ? g_recomp_cfg.vk_pbr_spec : 0.0f;
     pc.pbr_params[2] = use_pbr ? 1.0f : 0.0f;
     pc.pbr_params[3] = (st->fb_h > 0u) ? ((float)st->fb_w / (float)st->fb_h) : (4.0f / 3.0f);
+    pc.water_params[0] = is_water_cand ? g_recomp_cfg.vk_water_strength : 0.0f;
+    pc.water_params[1] = (float)(SDL_GetTicks() % 600000u) * 0.001f;
     vkCmdPushConstants(fr->cmd, g_pipe_layout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pc), &pc);

@@ -42,6 +42,8 @@ typedef struct RecompConfig {
     bool  vk_pbr_enabled;        /* Companion normal+roughness map lighting (Vulkan only) */
     float vk_pbr_bump;           /* 0.0..2.5 bump relief depth */
     float vk_pbr_spec;           /* 0.0..2.0 specular highlight intensity */
+    bool  vk_water_enabled;      /* Procedural animated water ripples/Fresnel/caustics (Vulkan only) */
+    float vk_water_strength;     /* 0.0..2.0 water effect intensity */
 
     /* Overlay */
     bool  show_fps_hud;          /* Show compact FPS/frametime HUD when F10 menu is closed */
