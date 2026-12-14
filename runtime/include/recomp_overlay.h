@@ -32,13 +32,16 @@ typedef struct RecompConfig {
     bool  replace_textures;      /* Replace 3D textures from <tex_dir>/replace/<hash>*.png */
     bool  dump_textures;         /* Dump unique 3D textures to <tex_dir>/dump/<hash>_WxH.png */
 
-    /* Vulkan Post-Processing */
+    /* Vulkan Post-Processing & PBR */
     bool  vk_ssao_enabled;       /* Screen-space ambient occlusion (Vulkan only) */
     float vk_ssao_strength;      /* 0.0..1.0 AO darkening intensity */
-    float vk_ssao_radius;        /* 6.0..40.0 pixel sample radius */
+    float vk_ssao_radius;        /* 8.0..64.0 pixel sample radius */
     bool  vk_bloom_enabled;      /* Selective HDR bloom for torches/lava/spells (Vulkan only) */
-    float vk_bloom_strength;     /* 0.0..1.5 bloom intensity */
-    float vk_bloom_threshold;    /* 0.2..1.0 bright-pass threshold */
+    float vk_bloom_strength;     /* 0.0..2.0 bloom intensity */
+    float vk_bloom_threshold;    /* 0.15..0.95 bright-pass threshold */
+    bool  vk_pbr_enabled;        /* Companion normal+roughness map lighting (Vulkan only) */
+    float vk_pbr_bump;           /* 0.0..2.5 bump relief depth */
+    float vk_pbr_spec;           /* 0.0..2.0 specular highlight intensity */
 
     /* Overlay */
     bool  show_fps_hud;          /* Show compact FPS/frametime HUD when F10 menu is closed */

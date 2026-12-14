@@ -62,6 +62,7 @@ typedef struct {
     float    tfactor[4];
     float    fog_color[4];
     uint32_t state_bits[4];
+    float    pbr_params[4]; /* x=bump, y=spec, z=has_nrm, w=fb_aspect */
 } VkPushConstants;
 
 typedef struct {
@@ -69,6 +70,11 @@ typedef struct {
     VkDeviceMemory  memory;
     VkImageView     view;
     uint32_t        w, h, mips;
+    /* Optional companion Normal+Roughness map (<hash>_nrm.png) */
+    VkImage         nrm_image;
+    VkDeviceMemory  nrm_memory;
+    VkImageView     nrm_view;
+    uint32_t        nrm_w, nrm_h, nrm_mips;
     VkDescriptorSet sets[4]; /* [wrap_u * 2 + wrap_v] */
 } VkTexSlot;
 
@@ -173,6 +179,7 @@ static uint32_t         g_cur_fb_h        = 768;
 static VkTexSlot        g_textures[VK_MAX_TEXTURES];
 static uint32_t         g_next_tex_id     = 1; /* 0 = 1x1 white, 1.. = game textures */
 static VkTexSlot        g_hud_tex         = {0};
+static VkTexSlot        g_flat_nrm        = {0}; /* 1x1 flat normal (128,128,255,220) fallback */
 static VkPipeEntry      g_pipes[VK_MAX_PIPELINES];
 static uint32_t         g_pipe_count      = 0;
 
@@ -264,6 +271,35 @@ static void cmd_image_barrier(VkCommandBuffer cmd, VkImage img,
     vkCmdPipelineBarrier(cmd, src_stg, dst_stg, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+static void write_tex_desc_set(VkDescriptorSet set, VkTexSlot *slot, uint32_t sidx) {
+    VkDescriptorImageInfo ii0 = {};
+    ii0.sampler     = g_samplers[sidx];
+    ii0.imageView   = slot->view;
+    ii0.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkDescriptorImageInfo ii1 = {};
+    ii1.sampler     = g_samplers[sidx];
+    ii1.imageView   = slot->nrm_view ? slot->nrm_view : (g_flat_nrm.view ? g_flat_nrm.view : slot->view);
+    ii1.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet w[2] = {};
+    w[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet          = set;
+    w[0].dstBinding      = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo      = &ii0;
+
+    w[1].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet          = set;
+    w[1].dstBinding      = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[1].pImageInfo      = &ii1;
+
+    vkUpdateDescriptorSets(g_dev, 2, w, 0, NULL);
+}
+
 static VkDescriptorSet get_tex_desc_set(VkTexSlot *slot, uint32_t sidx) {
     if (sidx > 3u) sidx = 0u;
     if (slot->sets[sidx] != VK_NULL_HANDLE) return slot->sets[sidx];
@@ -275,19 +311,18 @@ static VkDescriptorSet get_tex_desc_set(VkTexSlot *slot, uint32_t sidx) {
     if (vkAllocateDescriptorSets(g_dev, &ai, &slot->sets[sidx]) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
-    VkDescriptorImageInfo ii = {};
-    ii.sampler = g_samplers[sidx];
-    ii.imageView = slot->view;
-    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    w.dstSet = slot->sets[sidx];
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+    write_tex_desc_set(slot->sets[sidx], slot, sidx);
     return slot->sets[sidx];
+}
+
+static void destroy_tex_nrm(VkTexSlot *slot) {
+    if (slot->nrm_view)   vkDestroyImageView(g_dev, slot->nrm_view, NULL);
+    if (slot->nrm_image)  vkDestroyImage(g_dev, slot->nrm_image, NULL);
+    if (slot->nrm_memory) vkFreeMemory(g_dev, slot->nrm_memory, NULL);
+    slot->nrm_view   = VK_NULL_HANDLE;
+    slot->nrm_image  = VK_NULL_HANDLE;
+    slot->nrm_memory = VK_NULL_HANDLE;
+    slot->nrm_w = slot->nrm_h = slot->nrm_mips = 0;
 }
 
 static void destroy_tex_slot(VkTexSlot *slot) {
@@ -298,6 +333,7 @@ static void destroy_tex_slot(VkTexSlot *slot) {
     slot->image = VK_NULL_HANDLE;
     slot->memory = VK_NULL_HANDLE;
     slot->w = slot->h = slot->mips = 0;
+    destroy_tex_nrm(slot);
     for (int i = 0; i < 4; i++) slot->sets[i] = VK_NULL_HANDLE;
 }
 
@@ -450,6 +486,134 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
     vkDestroyBuffer(g_dev, stg, NULL);
     vkFreeMemory(g_dev, stg_mem, NULL);
     return id;
+}
+
+void vk_renderer_upload_normal_map(uint32_t tex_id, uint32_t w, uint32_t h,
+                                   const uint32_t *rgba, bool gen_mipmaps) {
+    if (!g_vk_ready || tex_id == 0 || tex_id >= g_next_tex_id) return;
+    VkTexSlot *slot = &g_textures[tex_id];
+
+    if (!rgba || w == 0 || h == 0) {
+        if (slot->nrm_image != VK_NULL_HANDLE) {
+            vkQueueWaitIdle(g_queue);
+            destroy_tex_nrm(slot);
+            for (uint32_t s = 0; s < 4; s++) {
+                if (slot->sets[s] != VK_NULL_HANDLE) write_tex_desc_set(slot->sets[s], slot, s);
+            }
+        }
+        return;
+    }
+
+    bool pot = ((w & (w - 1u)) == 0) && ((h & (h - 1u)) == 0);
+    uint32_t mips = 1;
+    if (gen_mipmaps && pot && (w > 1u || h > 1u)) {
+        uint32_t mx = w > h ? w : h;
+        while (mx > 1u) { mx >>= 1; mips++; }
+    }
+
+    bool recreated = false;
+    if (slot->nrm_image == VK_NULL_HANDLE || slot->nrm_w != w || slot->nrm_h != h || slot->nrm_mips != mips) {
+        if (slot->nrm_image != VK_NULL_HANDLE) {
+            vkQueueWaitIdle(g_queue);
+            destroy_tex_nrm(slot);
+        }
+        VkTexSlot tmp = {0};
+        VkImageUsageFlags extra = (mips > 1u) ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u;
+        if (!create_tex_image(&tmp, w, h, mips, extra)) return;
+        slot->nrm_image  = tmp.image;
+        slot->nrm_memory = tmp.memory;
+        slot->nrm_view   = tmp.view;
+        slot->nrm_w      = tmp.w;
+        slot->nrm_h      = tmp.h;
+        slot->nrm_mips   = tmp.mips;
+        recreated = true;
+    }
+
+    VkDeviceSize sz = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    VkBuffer stg = VK_NULL_HANDLE;
+    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+    if (!create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                       &stg, &stg_mem)) {
+        return;
+    }
+    void *mapped = NULL;
+    vkMapMemory(g_dev, stg_mem, 0, sz, 0, &mapped);
+    memcpy(mapped, rgba, (size_t)sz);
+    vkUnmapMemory(g_dev, stg_mem);
+
+    VkCommandBuffer cmd = begin_oneshot();
+    cmd_image_barrier(cmd, slot->nrm_image,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      0, mips);
+
+    VkBufferImageCopy region = {};
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel = 0;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = w;
+    region.imageExtent.height = h;
+    region.imageExtent.depth = 1;
+    vkCmdCopyBufferToImage(cmd, stg, slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    if (mips > 1u) {
+        int32_t mw = (int32_t)w, mh = (int32_t)h;
+        for (uint32_t lvl = 1; lvl < mips; lvl++) {
+            cmd_image_barrier(cmd, slot->nrm_image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              lvl - 1, 1);
+            int32_t nw = mw > 1 ? mw / 2 : 1;
+            int32_t nh = mh > 1 ? mh / 2 : 1;
+            VkImageBlit blit = {};
+            blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            blit.srcSubresource.mipLevel = lvl - 1;
+            blit.srcSubresource.layerCount = 1;
+            blit.srcOffsets[1].x = mw;
+            blit.srcOffsets[1].y = mh;
+            blit.srcOffsets[1].z = 1;
+            blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            blit.dstSubresource.mipLevel = lvl;
+            blit.dstSubresource.layerCount = 1;
+            blit.dstOffsets[1].x = nw;
+            blit.dstOffsets[1].y = nh;
+            blit.dstOffsets[1].z = 1;
+            vkCmdBlitImage(cmd, slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &blit, VK_FILTER_LINEAR);
+            cmd_image_barrier(cmd, slot->nrm_image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              lvl - 1, 1);
+            mw = nw;
+            mh = nh;
+        }
+        cmd_image_barrier(cmd, slot->nrm_image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          mips - 1, 1);
+    } else {
+        cmd_image_barrier(cmd, slot->nrm_image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          0, 1);
+    }
+
+    end_oneshot(cmd);
+    vkDestroyBuffer(g_dev, stg, NULL);
+    vkFreeMemory(g_dev, stg_mem, NULL);
+
+    if (recreated) {
+        for (uint32_t s = 0; s < 4; s++) {
+            if (slot->sets[s] != VK_NULL_HANDLE) write_tex_desc_set(slot->sets[s], slot, s);
+        }
+    }
 }
 
 static VkCompareOp d3d_cmp_to_vk(uint32_t fn) {
@@ -1339,8 +1503,8 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     cpci.queueFamilyIndex = g_qfam;
     vkCreateCommandPool(g_dev, &cpci, NULL, &g_cmd_pool);
 
-    /* Descriptor pools */
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_MAX_TEXTURES * 4u + 16u };
+    /* Descriptor pools (2 samplers per set: albedo + normal/roughness) */
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (VK_MAX_TEXTURES * 4u + 16u) * 2u };
     VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpci.maxSets = VK_MAX_TEXTURES * 4u + 16u;
     dpci.poolSizeCount = 1;
@@ -1355,15 +1519,19 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     idpci.pPoolSizes = &ips;
     vkCreateDescriptorPool(g_dev, &idpci, NULL, &g_imgui_desc_pool);
 
-    /* Descriptor set layout & pipeline layout */
-    VkDescriptorSetLayoutBinding bnd = {};
-    bnd.binding = 0;
-    bnd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bnd.descriptorCount = 1;
-    bnd.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    /* Descriptor set layout & pipeline layout (binding 0 = albedo, binding 1 = normal+roughness) */
+    VkDescriptorSetLayoutBinding bnd[2] = {};
+    bnd[0].binding = 0;
+    bnd[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bnd[0].descriptorCount = 1;
+    bnd[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bnd[1].binding = 1;
+    bnd[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bnd[1].descriptorCount = 1;
+    bnd[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dslci.bindingCount = 1;
-    dslci.pBindings = &bnd;
+    dslci.bindingCount = 2;
+    dslci.pBindings = bnd;
     vkCreateDescriptorSetLayout(g_dev, &dslci, NULL, &g_set_layout);
 
     VkPushConstantRange pcr = {};
@@ -1433,6 +1601,38 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
 
     g_vk_ready = true;
 
+    /* Upload 1x1 flat normal+roughness fallback (128, 128, 255, 220) */
+    if (create_tex_image(&g_flat_nrm, 1, 1, 1, 0)) {
+        uint32_t flat_px = 0xDCFF8080u;
+        VkBuffer stg = VK_NULL_HANDLE;
+        VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+        if (create_buffer(4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &stg, &stg_mem)) {
+            void *mp = NULL;
+            vkMapMemory(g_dev, stg_mem, 0, 4, 0, &mp);
+            memcpy(mp, &flat_px, 4);
+            vkUnmapMemory(g_dev, stg_mem);
+            VkCommandBuffer cmd = begin_oneshot();
+            cmd_image_barrier(cmd, g_flat_nrm.image,
+                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1);
+            VkBufferImageCopy rg = {};
+            rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            rg.imageSubresource.layerCount = 1;
+            rg.imageExtent.width = 1; rg.imageExtent.height = 1; rg.imageExtent.depth = 1;
+            vkCmdCopyBufferToImage(cmd, stg, g_flat_nrm.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+            cmd_image_barrier(cmd, g_flat_nrm.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1);
+            end_oneshot(cmd);
+            vkDestroyBuffer(g_dev, stg, NULL);
+            vkFreeMemory(g_dev, stg_mem, NULL);
+        }
+    }
+
     /* Upload 1x1 white fallback texture into slot 0 */
     uint32_t white = 0xFFFFFFFFu;
     g_next_tex_id = 0;
@@ -1466,6 +1666,7 @@ void vk_renderer_shutdown(void) {
 
     for (uint32_t i = 0; i < g_next_tex_id; i++) destroy_tex_slot(&g_textures[i]);
     destroy_tex_slot(&g_hud_tex);
+    destroy_tex_slot(&g_flat_nrm);
 
     for (uint32_t i = 0; i < g_pipe_count; i++) {
         if (g_pipes[i].pipeline) vkDestroyPipeline(g_dev, g_pipes[i].pipeline, NULL);
@@ -1687,6 +1888,13 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     pc.state_bits[1] = (st->alpha_test ? 1u : 0u) |
                        ((st->alpha_func & 0xFu) << 4) |
                        ((st->alpha_ref  & 0xFFu) << 8);
+    bool is_additive = st->alpha_blend && (st->dst_blend == 2u /* D3DBLEND_ONE */);
+    bool use_pbr = g_recomp_cfg.vk_pbr_enabled && !is_additive &&
+                   tid > 0u && g_textures[tid].nrm_view != VK_NULL_HANDLE;
+    pc.pbr_params[0] = use_pbr ? g_recomp_cfg.vk_pbr_bump : 0.0f;
+    pc.pbr_params[1] = use_pbr ? g_recomp_cfg.vk_pbr_spec : 0.0f;
+    pc.pbr_params[2] = use_pbr ? 1.0f : 0.0f;
+    pc.pbr_params[3] = (st->fb_h > 0u) ? ((float)st->fb_w / (float)st->fb_h) : (4.0f / 3.0f);
     vkCmdPushConstants(fr->cmd, g_pipe_layout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pc), &pc);

@@ -10,7 +10,9 @@ extern "C" {
 
 typedef struct TexReplaceStats {
     uint32_t indexed_files;
+    uint32_t indexed_normals;
     uint32_t loaded_cache;
+    uint32_t loaded_normals;
     uint32_t replaced_uploads;
     uint32_t dumped_textures;
 } TexReplaceStats;
@@ -32,6 +34,12 @@ void tex_replace_shutdown(void);
  * - Otherwise returns false and sets (*out_w, *out_h, *out_rgba) to the original (w, h, rgba). */
 bool tex_replace_process(uint32_t w, uint32_t h, const uint32_t *rgba,
                          uint32_t *out_w, uint32_t *out_h, const uint32_t **out_rgba);
+
+/* Extended version that also returns an optional companion Normal+Roughness map (<hash>_nrm.png).
+ * Sets (*out_nrm_rgba) to NULL if no companion normal map exists for this texture. */
+bool tex_replace_process_ex(uint32_t w, uint32_t h, const uint32_t *rgba,
+                            uint32_t *out_w, uint32_t *out_h, const uint32_t **out_rgba,
+                            uint32_t *out_nrm_w, uint32_t *out_nrm_h, const uint32_t **out_nrm_rgba);
 
 /* Query current base directory and live statistics for the F10 overlay. */
 const char *tex_replace_get_dir(void);

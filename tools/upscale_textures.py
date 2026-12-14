@@ -234,10 +234,123 @@ def existing_hashes(output_dir: str) -> set:
         return found
     for root, _, files in os.walk(output_dir):
         for fn in files:
+            if fn.lower().endswith("_nrm.png"):
+                continue
             m = HASH_RE.match(fn)
             if m:
                 found.add(m.group(1).lower())
     return found
+
+
+def _box_blur_periodic(img: np.ndarray, radius: int) -> np.ndarray:
+    """Fast separable periodic box blur (2 passes ~ Gaussian) for seamless tiles."""
+    if radius <= 0:
+        return img
+    out = img.copy()
+    k = 2 * radius + 1
+    for _ in range(2):
+        acc = np.zeros_like(out)
+        for d in range(-radius, radius + 1):
+            acc += np.roll(out, d, axis=1)
+        out = acc / k
+        acc = np.zeros_like(out)
+        for d in range(-radius, radius + 1):
+            acc += np.roll(out, d, axis=0)
+        out = acc / k
+    return out
+
+
+def _sobel_periodic(h: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Periodic 3x3 Sobel gradients (gx, gy) on a 2D float32 heightmap."""
+    tl = np.roll(np.roll(h, 1, axis=0), 1, axis=1)
+    tc = np.roll(h, 1, axis=0)
+    tr = np.roll(np.roll(h, 1, axis=0), -1, axis=1)
+    ml = np.roll(h, 1, axis=1)
+    mr = np.roll(h, -1, axis=1)
+    bl = np.roll(np.roll(h, -1, axis=0), 1, axis=1)
+    bc = np.roll(h, -1, axis=0)
+    br = np.roll(np.roll(h, -1, axis=0), -1, axis=1)
+    gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+    gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+    return gx * 0.25, gy * 0.25
+
+
+def generate_normal_roughness(
+    im: Image.Image,
+    strength: float = 2.6,
+) -> Image.Image:
+    """
+    Generate a packed RGBA tangent-space Normal + Roughness companion map:
+      - RGB: tangent-space normal (OpenGL/Vulkan +Y up convention, flat = 128,128,255)
+      - A:   roughness (0 = glossy/wet, 255 = matte mortar/dirt)
+    Uses 3-octave multi-scale periodic Sobel gradients so both broad brick bevels
+    and fine stone grain have crisp 3D relief without tile seams.
+    """
+    rgba = np.array(im.convert("RGBA"), dtype=np.float32) / 255.0
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3]
+
+    # Linear luminance as base height proxy
+    lin = np.power(np.clip(rgb, 0.0, 1.0), 2.2)
+    luma = 0.2126 * lin[:, :, 0] + 0.7152 * lin[:, :, 1] + 0.0722 * lin[:, :, 2]
+
+    # Scale-adaptive blur radii so 256/512/1024 textures produce consistent bevel widths
+    min_dim = min(luma.shape[0], luma.shape[1])
+    r_med = max(1, min_dim // 160)   # ~3 px at 512
+    r_big = max(2, min_dim // 64)    # ~8 px at 512
+
+    h_fine = luma
+    h_med = _box_blur_periodic(luma, r_med)
+    h_big = _box_blur_periodic(luma, r_big)
+
+    gx1, gy1 = _sobel_periodic(h_fine)
+    gx2, gy2 = _sobel_periodic(h_med)
+    gx3, gy3 = _sobel_periodic(h_big)
+
+    gx = 0.45 * gx1 + 0.35 * gx2 + 0.20 * gx3
+    gy = 0.45 * gy1 + 0.35 * gy2 + 0.20 * gy3
+
+    # Suppress gradients on transparent pixels
+    opaque_mask = (alpha > 0.5).astype(np.float32)
+    gx *= opaque_mask
+    gy *= opaque_mask
+
+    nx = -gx * strength
+    ny = -gy * strength
+    nz = np.ones_like(nx)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
+    nx *= inv_len
+    ny *= inv_len
+    nz *= inv_len
+
+    # Roughness: dark crevices/mortar -> rough (~0.88), raised/saturated surfaces -> smoother (~0.32)
+    local_cavity = np.clip(h_big - h_med, 0.0, 1.0)
+    cmax = np.max(rgb, axis=2)
+    cmin = np.min(rgb, axis=2)
+    sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+    # Base roughness inversely related to luminance + raised bevels + saturation (gold/wet stone)
+    rough = 0.84 - 0.34 * np.sqrt(np.clip(luma, 0.0, 1.0)) - 0.14 * sat + 0.55 * local_cavity
+    rough = np.clip(rough, 0.24, 0.96)
+    rough = np.where(alpha > 0.5, rough, 0.90)
+
+    out = np.empty((luma.shape[0], luma.shape[1], 4), dtype=np.uint8)
+    out[:, :, 0] = np.clip(np.round((nx * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    out[:, :, 1] = np.clip(np.round((ny * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    out[:, :, 2] = np.clip(np.round((nz * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(np.round(rough * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGBA")
+
+
+def save_companion_pbr(
+    albedo_im: Image.Image,
+    dst_dir: str,
+    tex_hash: str,
+    normal_strength: float = 2.6,
+) -> str:
+    nrm_im = generate_normal_roughness(albedo_im, strength=normal_strength)
+    nrm_path = os.path.join(dst_dir, f"{tex_hash}_nrm.png")
+    nrm_im.save(nrm_path, format="PNG")
+    return nrm_path
 
 
 def upscale_one(
@@ -248,6 +361,8 @@ def upscale_one(
     dst_dir: str,
     tex_hash: str,
     target_scale: Optional[int],
+    gen_pbr: bool = True,
+    normal_strength: float = 2.6,
 ) -> Tuple[str, Tuple[int, int], Tuple[int, int]]:
     with Image.open(src_path) as im:
         rgba = np.array(im.convert("RGBA"))
@@ -282,6 +397,8 @@ def upscale_one(
 
         out_path = os.path.join(dst_dir, f"{tex_hash}_{new_w}x{new_h}.png")
         final_im.save(out_path, format="PNG")
+        if gen_pbr:
+            save_companion_pbr(final_im, dst_dir, tex_hash, normal_strength=normal_strength)
     return out_path, (orig_w, orig_h), (new_w, new_h)
 
 
@@ -341,7 +458,49 @@ def main() -> int:
         default=None,
         help="Optional path to export the ComfyUI API workflow JSON",
     )
+    parser.add_argument(
+        "--no-pbr",
+        action="store_true",
+        help="Skip generating companion <hash>_nrm.png Normal+Roughness maps",
+    )
+    parser.add_argument(
+        "--pbr-only",
+        action="store_true",
+        help="Generate <hash>_nrm.png Normal+Roughness maps for all existing PNGs in --output (no ComfyUI needed)",
+    )
+    parser.add_argument(
+        "--normal-strength",
+        type=float,
+        default=2.6,
+        help="Normal map relief strength (default: 2.6)",
+    )
     args = parser.parse_args()
+
+    if args.pbr_only:
+        os.makedirs(args.output, exist_ok=True)
+        albedo_files = []
+        for fn in sorted(os.listdir(args.output)):
+            if not fn.lower().endswith(".png") or fn.lower().endswith("_nrm.png"):
+                continue
+            m = HASH_RE.match(fn)
+            if m:
+                albedo_files.append((os.path.join(args.output, fn), m.group(1).lower()))
+        if not albedo_files:
+            print(f"No replacement albedo PNGs found in {args.output}", file=sys.stderr)
+            return 1
+        t0 = time.time()
+        generated = 0
+        for idx, (path, tex_hash) in enumerate(albedo_files, start=1):
+            nrm_path = os.path.join(args.output, f"{tex_hash}_nrm.png")
+            if not args.overwrite and os.path.exists(nrm_path):
+                continue
+            with Image.open(path) as im:
+                save_companion_pbr(im, args.output, tex_hash, normal_strength=args.normal_strength)
+            generated += 1
+            if idx == len(albedo_files) or idx % 20 == 0:
+                print(f"[{idx}/{len(albedo_files)}] generated {generated} normal+roughness maps...", flush=True)
+        print(f"Generated {generated} companion _nrm.png maps in {time.time() - t0:.1f}s -> {args.output}")
+        return 0
 
     if args.save_workflow:
         wf = build_workflow("example.png", args.model)
@@ -412,6 +571,8 @@ def main() -> int:
                 args.output,
                 tex_hash,
                 args.target_scale,
+                gen_pbr=not args.no_pbr,
+                normal_strength=args.normal_strength,
             )
             print(
                 f"[{idx}/{len(todo)}] {tex_hash} ({ow}x{oh} -> {nw}x{nh}) -> {os.path.basename(out_path)}",

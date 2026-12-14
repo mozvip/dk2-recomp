@@ -77,6 +77,10 @@ void vk_renderer_get_imgui_info(VkImGuiInitInfo *out);
 uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h,
                                     const uint32_t *rgba, bool gen_mipmaps);
 
+/* Attach or clear an optional companion Normal+Roughness map on an existing texture slot */
+void vk_renderer_upload_normal_map(uint32_t tex_id, uint32_t w, uint32_t h,
+                                   const uint32_t *rgba, bool gen_mipmaps);
+
 /* Per-frame rendering */
 void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h);
 void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *verts, uint32_t vcnt);

@@ -36,8 +36,11 @@ RecompConfig g_recomp_cfg = {
     /* vk_ssao_strength      */ 0.75f,
     /* vk_ssao_radius        */ 24.0f,
     /* vk_bloom_enabled      */ true,
-    /* vk_bloom_strength     */ 0.75f,
-    /* vk_bloom_threshold    */ 0.55f,
+    /* vk_bloom_strength     */ 0.40f,
+    /* vk_bloom_threshold    */ 0.50f,
+    /* vk_pbr_enabled        */ true,
+    /* vk_pbr_bump           */ 1.15f,
+    /* vk_pbr_spec           */ 0.65f,
     /* show_fps_hud          */ false,
 };
 
@@ -127,8 +130,11 @@ static void reset_defaults(void) {
     g_recomp_cfg.vk_ssao_strength      = 0.75f;
     g_recomp_cfg.vk_ssao_radius        = 24.0f;
     g_recomp_cfg.vk_bloom_enabled      = true;
-    g_recomp_cfg.vk_bloom_strength     = 0.75f;
-    g_recomp_cfg.vk_bloom_threshold    = 0.55f;
+    g_recomp_cfg.vk_bloom_strength     = 0.40f;
+    g_recomp_cfg.vk_bloom_threshold    = 0.50f;
+    g_recomp_cfg.vk_pbr_enabled        = true;
+    g_recomp_cfg.vk_pbr_bump           = 1.15f;
+    g_recomp_cfg.vk_pbr_spec           = 0.65f;
 }
 
 extern "C" void recomp_config_init(void) {
@@ -159,6 +165,9 @@ extern "C" void recomp_config_init(void) {
     }
     if ((v = std::getenv("DK2_BLOOM")) && *v) {
         g_recomp_cfg.vk_bloom_enabled = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_PBR")) && *v) {
+        g_recomp_cfg.vk_pbr_enabled = (std::atoi(v) != 0);
     }
     if ((v = std::getenv("DK2_CURSOR_SCALE")) && *v) {
         float f = std::strtof(v, nullptr);
@@ -535,16 +544,26 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                     if (ImGui::Button("Rescan Replacement Folder")) {
                         tex_replace_reload();
                     }
-                    ImGui::TextDisabled("Folder: %s  |  Indexed: %u  Cached: %u  Replaced: %u  Dumped: %u",
+                    ImGui::TextDisabled("Folder: %s  |  Indexed: %u (Nrm: %u)  Cached: %u  Replaced: %u  Dumped: %u",
                                         tex_replace_get_dir(),
-                                        tstats.indexed_files, tstats.loaded_cache,
+                                        tstats.indexed_files, tstats.indexed_normals,
+                                        tstats.loaded_cache,
                                         tstats.replaced_uploads, tstats.dumped_textures);
                 }
 
-                if (ImGui::CollapsingHeader("Vulkan Post-Processing (SSAO & Bloom)", ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (ImGui::CollapsingHeader("Vulkan Post-Processing & PBR", ImGuiTreeNodeFlags_DefaultOpen)) {
                     if (!vk_renderer_is_enabled()) {
-                        ImGui::TextDisabled("Launch with --vulkan to enable SSAO & Bloom.");
+                        ImGui::TextDisabled("Launch with --vulkan to enable SSAO, Bloom & Normal Mapping.");
                     } else {
+                        ImGui::Checkbox("Normal & Roughness Mapping (PBR)", &g_recomp_cfg.vk_pbr_enabled);
+                        if (g_recomp_cfg.vk_pbr_enabled) {
+                            ImGui::Indent(16.0f);
+                            ImGui::SetNextItemWidth(200.0f);
+                            ImGui::SliderFloat("Bump Depth", &g_recomp_cfg.vk_pbr_bump, 0.0f, 2.5f, "%.2f");
+                            ImGui::SetNextItemWidth(200.0f);
+                            ImGui::SliderFloat("Specular Strength", &g_recomp_cfg.vk_pbr_spec, 0.0f, 2.0f, "%.2f");
+                            ImGui::Unindent(16.0f);
+                        }
                         ImGui::Checkbox("Ambient Occlusion (SSAO)", &g_recomp_cfg.vk_ssao_enabled);
                         if (g_recomp_cfg.vk_ssao_enabled) {
                             ImGui::Indent(16.0f);

@@ -18,6 +18,12 @@ typedef struct TexEntry {
     uint32_t  w;
     uint32_t  h;
     uint32_t *rgba;
+    /* Optional companion Normal+Roughness map (<hash>_nrm.png) */
+    char     *nrm_path;
+    bool      nrm_load_attempted;
+    uint32_t  nrm_w;
+    uint32_t  nrm_h;
+    uint32_t *nrm_rgba;
 } TexEntry;
 
 typedef struct HashSet {
@@ -39,9 +45,11 @@ static size_t    g_table_count     = 0;
 static HashSet   g_dumped          = {0};
 static bool      g_dump_dir_ready  = false;
 
-static uint32_t  g_stat_loaded     = 0;
-static uint32_t  g_stat_replaced   = 0;
-static uint32_t  g_stat_dumped     = 0;
+static uint32_t  g_stat_indexed_nrm = 0;
+static uint32_t  g_stat_loaded      = 0;
+static uint32_t  g_stat_loaded_nrm  = 0;
+static uint32_t  g_stat_replaced    = 0;
+static uint32_t  g_stat_dumped      = 0;
 
 static uint64_t tex_hash_rgba(uint32_t w, uint32_t h, const uint32_t *rgba) {
     uint64_t hval = 14695981039346656037ULL; /* FNV-1a 64-bit offset basis */
@@ -137,7 +145,7 @@ static void table_grow(void) {
     g_table_cap = new_cap;
 }
 
-static void table_insert(uint64_t hash, const char *path) {
+static void table_insert(uint64_t hash, const char *path, bool is_normal) {
     if (g_table_cap == 0 || (g_table_count + 1) * 10 >= g_table_cap * 7) {
         table_grow();
     }
@@ -146,16 +154,26 @@ static void table_insert(uint64_t hash, const char *path) {
     size_t slot = (size_t)(hash ^ (hash >> 32)) & mask;
     while (g_table[slot].used) {
         if (g_table[slot].hash == hash) {
-            /* Update existing entry path */
-            free(g_table[slot].path);
-            g_table[slot].path = strdup(path);
+            if (is_normal) {
+                if (!g_table[slot].nrm_path) g_stat_indexed_nrm++;
+                free(g_table[slot].nrm_path);
+                g_table[slot].nrm_path = strdup(path);
+            } else {
+                free(g_table[slot].path);
+                g_table[slot].path = strdup(path);
+            }
             return;
         }
         slot = (slot + 1) & mask;
     }
     g_table[slot].used = true;
     g_table[slot].hash = hash;
-    g_table[slot].path = strdup(path);
+    if (is_normal) {
+        g_table[slot].nrm_path = strdup(path);
+        g_stat_indexed_nrm++;
+    } else {
+        g_table[slot].path = strdup(path);
+    }
     g_table_count++;
 }
 
@@ -176,17 +194,21 @@ static void table_clear(void) {
             if (g_table[i].used) {
                 free(g_table[i].path);
                 free(g_table[i].rgba);
+                free(g_table[i].nrm_path);
+                free(g_table[i].nrm_rgba);
             }
         }
         free(g_table);
         g_table = NULL;
     }
-    g_table_cap   = 0;
-    g_table_count = 0;
-    g_stat_loaded = 0;
+    g_table_cap        = 0;
+    g_table_count      = 0;
+    g_stat_indexed_nrm = 0;
+    g_stat_loaded      = 0;
+    g_stat_loaded_nrm  = 0;
 }
 
-static bool parse_hash_filename(const char *name, uint64_t *out_hash) {
+static bool parse_hash_filename(const char *name, uint64_t *out_hash, bool *out_is_normal) {
     size_t len = strlen(name);
     if (len < 20) return false; /* at least 16 hex digits + ".png" */
     if (strcasecmp(name + len - 4, ".png") != 0) return false;
@@ -204,6 +226,7 @@ static bool parse_hash_filename(const char *name, uint64_t *out_hash) {
     char sep = name[16];
     if (sep != '.' && sep != '_' && sep != '-') return false;
     *out_hash = h;
+    *out_is_normal = (len >= 24 && strcasecmp(name + len - 8, "_nrm.png") == 0);
     return true;
 }
 
@@ -221,8 +244,9 @@ static void scan_dir_recursive(const char *dir_path) {
             scan_dir_recursive(full);
         } else if (S_ISREG(st.st_mode)) {
             uint64_t h = 0;
-            if (parse_hash_filename(ent->d_name, &h)) {
-                table_insert(h, full);
+            bool is_nrm = false;
+            if (parse_hash_filename(ent->d_name, &h, &is_nrm)) {
+                table_insert(h, full, is_nrm);
             }
         }
     }
@@ -400,11 +424,15 @@ void tex_replace_shutdown(void) {
     g_initialized = false;
 }
 
-bool tex_replace_process(uint32_t w, uint32_t h, const uint32_t *rgba,
-                         uint32_t *out_w, uint32_t *out_h, const uint32_t **out_rgba) {
+bool tex_replace_process_ex(uint32_t w, uint32_t h, const uint32_t *rgba,
+                            uint32_t *out_w, uint32_t *out_h, const uint32_t **out_rgba,
+                            uint32_t *out_nrm_w, uint32_t *out_nrm_h, const uint32_t **out_nrm_rgba) {
     *out_w    = w;
     *out_h    = h;
     *out_rgba = rgba;
+    if (out_nrm_w)    *out_nrm_w    = 0;
+    if (out_nrm_h)    *out_nrm_h    = 0;
+    if (out_nrm_rgba) *out_nrm_rgba = NULL;
 
     if (!rgba || w == 0 || h == 0) return false;
     if (!g_initialized) tex_replace_init();
@@ -429,10 +457,11 @@ bool tex_replace_process(uint32_t w, uint32_t h, const uint32_t *rgba,
         }
     }
 
+    bool replaced = false;
     if (do_replace) {
         TexEntry *e = table_find(hash);
         if (e) {
-            if (!e->load_attempted) {
+            if (e->path && !e->load_attempted) {
                 e->load_attempted = true;
                 e->rgba = load_png_rgba(e->path, &e->w, &e->h);
                 if (e->rgba) {
@@ -448,12 +477,33 @@ bool tex_replace_process(uint32_t w, uint32_t h, const uint32_t *rgba,
                 *out_h    = e->h;
                 *out_rgba = e->rgba;
                 g_stat_replaced++;
-                return true;
+                replaced = true;
+            }
+            if (out_nrm_rgba && e->nrm_path) {
+                if (!e->nrm_load_attempted) {
+                    e->nrm_load_attempted = true;
+                    e->nrm_rgba = load_png_rgba(e->nrm_path, &e->nrm_w, &e->nrm_h);
+                    if (e->nrm_rgba) {
+                        g_stat_loaded_nrm++;
+                    } else {
+                        fprintf(stderr, "[tex-replace] Failed to load normal PNG '%s'\n", e->nrm_path);
+                    }
+                }
+                if (e->nrm_rgba) {
+                    if (out_nrm_w) *out_nrm_w = e->nrm_w;
+                    if (out_nrm_h) *out_nrm_h = e->nrm_h;
+                    *out_nrm_rgba = e->nrm_rgba;
+                }
             }
         }
     }
 
-    return false;
+    return replaced;
+}
+
+bool tex_replace_process(uint32_t w, uint32_t h, const uint32_t *rgba,
+                         uint32_t *out_w, uint32_t *out_h, const uint32_t **out_rgba) {
+    return tex_replace_process_ex(w, h, rgba, out_w, out_h, out_rgba, NULL, NULL, NULL);
 }
 
 const char *tex_replace_get_dir(void) {
@@ -464,7 +514,9 @@ const char *tex_replace_get_dir(void) {
 void tex_replace_get_stats(TexReplaceStats *out) {
     if (!out) return;
     out->indexed_files    = (uint32_t)g_table_count;
+    out->indexed_normals  = g_stat_indexed_nrm;
     out->loaded_cache     = g_stat_loaded;
+    out->loaded_normals   = g_stat_loaded_nrm;
     out->replaced_uploads = g_stat_replaced;
     out->dumped_textures  = g_stat_dumped;
 }

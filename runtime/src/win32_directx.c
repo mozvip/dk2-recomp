@@ -309,8 +309,14 @@ static GLuint gl_bind_surface_texture(CpuState *c, uint32_t surf_va) {
                 }
                 uint32_t up_w = w, up_h = h;
                 const uint32_t *up_rgba = rgba;
-                tex_replace_process(w, h, rgba, &up_w, &up_h, &up_rgba);
+                uint32_t nrm_w = 0, nrm_h = 0;
+                const uint32_t *nrm_rgba = NULL;
+                tex_replace_process_ex(w, h, rgba, &up_w, &up_h, &up_rgba,
+                                       &nrm_w, &nrm_h, &nrm_rgba);
                 tid = vk_renderer_upload_texture(tid, up_w, up_h, up_rgba, true);
+                if (tid) {
+                    vk_renderer_upload_normal_map(tid, nrm_w, nrm_h, nrm_rgba, true);
+                }
                 mem_w32(c, surf_va + 16, tid);
             }
             mem_w32(c, surf_va + 20, 0);
