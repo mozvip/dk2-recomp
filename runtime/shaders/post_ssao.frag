@@ -70,11 +70,12 @@ void main() {
     float ca = cos(angle), sa = sin(angle);
     mat2 rot = mat2(ca, -sa, sa, ca);
 
-    // Scale screen-space sample radius inversely with depth (clamped to sensible pixel range)
-    float radius_px = clamp(pc.params0.z * (4.0 / max(z0, 1.0)), 6.0, pc.params0.z * 1.5);
+    // Resolution-scaled screen-space sample radius (directly controlled by AO Radius slider)
+    float res_scale = max(pc.params0.y / 768.0, 0.5);
+    float radius_px = pc.params0.z * res_scale;
     vec2 radius_uv = radius_px * inv_full;
     float bias = pc.params0.w * z0;
-    float range_max = max(z0 * 0.45, 0.35);
+    float range_max = max(z0 * 0.65, 0.5);
 
     float occ = 0.0;
     for (int i = 0; i < 16; i++) {
@@ -89,12 +90,12 @@ void main() {
         float diff = z_plane - zs;
 
         if (diff > bias && diff < range_max) {
-            float falloff = 1.0 - smoothstep(range_max * 0.4, range_max, diff);
-            float contrib = clamp((diff - bias) / max(z0 * 0.12, 0.05), 0.0, 1.0);
+            float falloff = 1.0 - smoothstep(range_max * 0.35, range_max, diff);
+            float contrib = clamp((diff - bias) / max(z0 * 0.06, 0.025), 0.0, 1.0);
             occ += contrib * falloff;
         }
     }
 
-    float ao = 1.0 - (occ / 16.0);
+    float ao = pow(clamp(1.0 - (occ / 16.0) * 1.5, 0.0, 1.0), 1.6);
     out_ao = clamp(ao, 0.0, 1.0);
 }

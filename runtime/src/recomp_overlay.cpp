@@ -33,11 +33,11 @@ RecompConfig g_recomp_cfg = {
     /* replace_textures      */ true,
     /* dump_textures         */ false,
     /* vk_ssao_enabled       */ true,
-    /* vk_ssao_strength      */ 0.65f,
-    /* vk_ssao_radius        */ 18.0f,
+    /* vk_ssao_strength      */ 0.75f,
+    /* vk_ssao_radius        */ 24.0f,
     /* vk_bloom_enabled      */ true,
-    /* vk_bloom_strength     */ 0.45f,
-    /* vk_bloom_threshold    */ 0.65f,
+    /* vk_bloom_strength     */ 0.75f,
+    /* vk_bloom_threshold    */ 0.55f,
     /* show_fps_hud          */ false,
 };
 
@@ -124,11 +124,11 @@ static void reset_defaults(void) {
     g_recomp_cfg.replace_textures      = true;
     g_recomp_cfg.dump_textures         = false;
     g_recomp_cfg.vk_ssao_enabled       = true;
-    g_recomp_cfg.vk_ssao_strength      = 0.65f;
-    g_recomp_cfg.vk_ssao_radius        = 18.0f;
+    g_recomp_cfg.vk_ssao_strength      = 0.75f;
+    g_recomp_cfg.vk_ssao_radius        = 24.0f;
     g_recomp_cfg.vk_bloom_enabled      = true;
-    g_recomp_cfg.vk_bloom_strength     = 0.45f;
-    g_recomp_cfg.vk_bloom_threshold    = 0.65f;
+    g_recomp_cfg.vk_bloom_strength     = 0.75f;
+    g_recomp_cfg.vk_bloom_threshold    = 0.55f;
 }
 
 extern "C" void recomp_config_init(void) {
@@ -551,16 +551,16 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                             ImGui::SetNextItemWidth(200.0f);
                             ImGui::SliderFloat("AO Strength", &g_recomp_cfg.vk_ssao_strength, 0.0f, 1.0f, "%.2f");
                             ImGui::SetNextItemWidth(200.0f);
-                            ImGui::SliderFloat("AO Radius (px)", &g_recomp_cfg.vk_ssao_radius, 6.0f, 40.0f, "%.0f");
+                            ImGui::SliderFloat("AO Radius (px)", &g_recomp_cfg.vk_ssao_radius, 8.0f, 64.0f, "%.0f");
                             ImGui::Unindent(16.0f);
                         }
                         ImGui::Checkbox("HDR Bloom (Torches / Lava / Spells)", &g_recomp_cfg.vk_bloom_enabled);
                         if (g_recomp_cfg.vk_bloom_enabled) {
                             ImGui::Indent(16.0f);
                             ImGui::SetNextItemWidth(200.0f);
-                            ImGui::SliderFloat("Bloom Strength", &g_recomp_cfg.vk_bloom_strength, 0.0f, 1.5f, "%.2f");
+                            ImGui::SliderFloat("Bloom Strength", &g_recomp_cfg.vk_bloom_strength, 0.0f, 2.0f, "%.2f");
                             ImGui::SetNextItemWidth(200.0f);
-                            ImGui::SliderFloat("Bloom Threshold", &g_recomp_cfg.vk_bloom_threshold, 0.20f, 1.0f, "%.2f");
+                            ImGui::SliderFloat("Bloom Threshold", &g_recomp_cfg.vk_bloom_threshold, 0.15f, 0.95f, "%.2f");
                             ImGui::Unindent(16.0f);
                         }
                     }

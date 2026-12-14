@@ -23,13 +23,10 @@ void main() {
             texture(u_tex, v_uv + vec2( 0.5,  0.5) * texel).rgb
         );
         float thresh = pc.params0.z;
-        float knee = 0.20;
-        // Weight luminance + max channel so saturated torches/lava/spells bloom nicely
-        float br = max(max(c.r, c.g), c.b) * 0.7 + dot(c, vec3(0.2126, 0.7152, 0.0722)) * 0.3;
-        float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
-        soft = (soft * soft) / max(4.0 * knee, 1e-5);
-        float contrib = max(soft, br - thresh) / max(br, 1e-5);
-        out_color = vec4(c * max(contrib, 0.0), 1.0);
+        // Weight max channel + luminance so saturated torches/lava/spells bloom richly
+        float br = max(max(c.r, c.g), c.b) * 0.75 + dot(c, vec3(0.2126, 0.7152, 0.0722)) * 0.25;
+        float w = smoothstep(thresh - 0.12, thresh + 0.12, br);
+        out_color = vec4(c * w, 1.0);
         return;
     }
 

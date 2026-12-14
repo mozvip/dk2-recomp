@@ -22,9 +22,9 @@ void main() {
     }
 
     if (pc.params0.y > 0.001) {
-        vec3 bloom = texture(u_bloom, v_uv).rgb * pc.params0.y;
+        vec3 bloom = texture(u_bloom, v_uv).rgb * (pc.params0.y * 1.6);
         // Soft screen-like highlight blend so bright torches/lava glow without harsh clipping
-        col = col + bloom * (1.0 - col * 0.35);
+        col = col + bloom * (1.0 - col * 0.30);
     }
 
     out_color = vec4(clamp(col, 0.0, 1.0), 1.0);
