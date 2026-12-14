@@ -52,10 +52,11 @@ typedef struct {
     uint32_t       w, h;
 } VkOffscreenTarget;
 
-#define VK_MAX_FRAMES      2
-#define VK_MAX_TEXTURES    4096
-#define VK_MAX_PIPELINES   256
-#define VK_VB_CAPACITY     (8u * 1024u * 1024u) /* 8 MB per frame (~220k vertices) */
+#define VK_MAX_FRAMES         2
+#define VK_MAX_TEXTURES       4096
+#define VK_MAX_PIPELINES      256
+#define VK_VB_CAPACITY        (8u * 1024u * 1024u)  /* 8 MB per frame (~220k vertices) */
+#define VK_TEX_STAGE_CAPACITY (16u * 1024u * 1024u) /* 16 MB per-frame async texture upload ring */
 
 typedef struct {
     float    inv_fb_and_fog[4];
@@ -97,6 +98,10 @@ typedef struct {
     VkDeviceMemory  hud_stage_mem;
     uint8_t        *hud_stage_mapped;
     size_t          hud_stage_cap;
+    VkBuffer        tex_stage;
+    VkDeviceMemory  tex_stage_mem;
+    uint8_t        *tex_stage_mapped;
+    uint32_t        tex_stage_used;
 } VkFrameData;
 
 static bool             g_vk_enabled      = false;
@@ -133,6 +138,7 @@ static VkImageView      g_msaa_color_view = VK_NULL_HANDLE;
 static VkSampleCountFlagBits g_msaa_samples = VK_SAMPLE_COUNT_1_BIT;
 static float            g_max_aniso       = 1.0f;
 static VkRenderPass     g_rp_3d           = VK_NULL_HANDLE;
+static VkRenderPass     g_rp_3d_resume    = VK_NULL_HANDLE;
 static VkRenderPass     g_rp_hud          = VK_NULL_HANDLE;
 static VkRenderPass     g_rp_post_r8      = VK_NULL_HANDLE;
 static VkRenderPass     g_rp_post_hdr     = VK_NULL_HANDLE;
@@ -380,66 +386,34 @@ static bool create_tex_image(VkTexSlot *slot, uint32_t w, uint32_t h, uint32_t m
     return true;
 }
 
-uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h,
-                                    const uint32_t *rgba, bool gen_mipmaps) {
-    if (!g_vk_ready || !rgba || w == 0 || h == 0) return 0;
+static void set_aspect_viewport(VkCommandBuffer cmd, uint32_t fb_w, uint32_t fb_h);
 
-    uint32_t id = existing_id;
-    if (id == 0 || id >= VK_MAX_TEXTURES) {
-        if (g_next_tex_id >= VK_MAX_TEXTURES) return 0;
-        id = g_next_tex_id++;
-    }
-    VkTexSlot *slot = &g_textures[id];
-
-    bool pot = ((w & (w - 1u)) == 0) && ((h & (h - 1u)) == 0);
-    uint32_t mips = 1;
-    if (gen_mipmaps && pot && (w > 1u || h > 1u)) {
-        uint32_t mx = w > h ? w : h;
-        while (mx > 1u) { mx >>= 1; mips++; }
-    }
-
-    if (slot->image == VK_NULL_HANDLE || slot->w != w || slot->h != h || slot->mips != mips) {
-        if (slot->image != VK_NULL_HANDLE) {
-            vkQueueWaitIdle(g_queue);
-            destroy_tex_slot(slot);
-        }
-        VkImageUsageFlags extra = (mips > 1u) ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u;
-        if (!create_tex_image(slot, w, h, mips, extra)) return 0;
-    }
-
-    VkDeviceSize sz = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
-    VkBuffer stg = VK_NULL_HANDLE;
-    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
-    if (!create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                       &stg, &stg_mem)) {
-        return id;
-    }
-    void *mapped = NULL;
-    vkMapMemory(g_dev, stg_mem, 0, sz, 0, &mapped);
-    memcpy(mapped, rgba, (size_t)sz);
-    vkUnmapMemory(g_dev, stg_mem);
-
-    VkCommandBuffer cmd = begin_oneshot();
-    cmd_image_barrier(cmd, slot->image,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+static void record_image_upload(VkCommandBuffer cmd, VkImage img, VkBuffer src_buf,
+                                VkDeviceSize buf_off, uint32_t w, uint32_t h, uint32_t mips,
+                                bool is_reuse) {
+    cmd_image_barrier(cmd, img,
+                      is_reuse ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      is_reuse ? VK_ACCESS_SHADER_READ_BIT : 0,
+                      VK_ACCESS_TRANSFER_WRITE_BIT,
+                      is_reuse ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
                       0, mips);
 
     VkBufferImageCopy region = {};
+    region.bufferOffset = buf_off;
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     region.imageSubresource.mipLevel = 0;
     region.imageSubresource.layerCount = 1;
     region.imageExtent.width = w;
     region.imageExtent.height = h;
     region.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(cmd, stg, slot->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyBufferToImage(cmd, src_buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     if (mips > 1u) {
         int32_t mw = (int32_t)w, mh = (int32_t)h;
         for (uint32_t lvl = 1; lvl < mips; lvl++) {
-            cmd_image_barrier(cmd, slot->image,
+            cmd_image_barrier(cmd, img,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -459,10 +433,10 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
             blit.dstOffsets[1].x = nw;
             blit.dstOffsets[1].y = nh;
             blit.dstOffsets[1].z = 1;
-            vkCmdBlitImage(cmd, slot->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           slot->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vkCmdBlitImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &blit, VK_FILTER_LINEAR);
-            cmd_image_barrier(cmd, slot->image,
+            cmd_image_barrier(cmd, img,
                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -470,22 +444,103 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
             mw = nw;
             mh = nh;
         }
-        cmd_image_barrier(cmd, slot->image,
+        cmd_image_barrier(cmd, img,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           mips - 1, 1);
     } else {
-        cmd_image_barrier(cmd, slot->image,
+        cmd_image_barrier(cmd, img,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                           0, 1);
     }
+}
 
+static void upload_image_rgba(VkImage img, uint32_t w, uint32_t h, uint32_t mips,
+                              const uint32_t *rgba, bool is_reuse) {
+    VkDeviceSize sz = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+    VkFrameData *fr = &g_frames[g_frame_idx];
+    uint32_t off = (fr->tex_stage_used + 15u) & ~15u;
+
+    /* Fast path: zero-stall async upload recorded directly into the active frame's command buffer */
+    if (g_frame_active && fr->tex_stage_mapped && (VkDeviceSize)off + sz <= VK_TEX_STAGE_CAPACITY) {
+        memcpy(fr->tex_stage_mapped + off, rgba, (size_t)sz);
+        fr->tex_stage_used = off + (uint32_t)sz;
+
+        bool was_in_3d = g_in_3d_pass;
+        if (was_in_3d) {
+            vkCmdEndRenderPass(fr->cmd);
+            g_in_3d_pass = false;
+        }
+        record_image_upload(fr->cmd, img, fr->tex_stage, (VkDeviceSize)off, w, h, mips, is_reuse);
+        if (was_in_3d && g_rp_3d_resume != VK_NULL_HANDLE) {
+            VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+            rpbi.renderPass = g_rp_3d_resume;
+            rpbi.framebuffer = g_fb_3d;
+            rpbi.renderArea.extent = g_swap_ext;
+            vkCmdBeginRenderPass(fr->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+            set_aspect_viewport(fr->cmd, g_cur_fb_w, g_cur_fb_h);
+            VkDeviceSize zero_off = 0;
+            vkCmdBindVertexBuffers(fr->cmd, 0, 1, &fr->vb, &zero_off);
+            g_bound_pipe = VK_NULL_HANDLE;
+            g_bound_set  = VK_NULL_HANDLE;
+            g_in_3d_pass = true;
+        }
+        return;
+    }
+
+    /* Fallback path (before first frame or >16 MB uploaded in one frame): synchronous oneshot */
+    VkBuffer stg = VK_NULL_HANDLE;
+    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+    if (!create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                       &stg, &stg_mem)) {
+        return;
+    }
+    void *mapped = NULL;
+    vkMapMemory(g_dev, stg_mem, 0, sz, 0, &mapped);
+    memcpy(mapped, rgba, (size_t)sz);
+    vkUnmapMemory(g_dev, stg_mem);
+
+    VkCommandBuffer cmd = begin_oneshot();
+    record_image_upload(cmd, img, stg, 0, w, h, mips, false);
     end_oneshot(cmd);
     vkDestroyBuffer(g_dev, stg, NULL);
     vkFreeMemory(g_dev, stg_mem, NULL);
+}
+
+uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h,
+                                    const uint32_t *rgba, bool gen_mipmaps) {
+    if (!g_vk_ready || !rgba || w == 0 || h == 0) return 0;
+
+    uint32_t id = existing_id;
+    if (id == 0 || id >= VK_MAX_TEXTURES) {
+        if (g_next_tex_id >= VK_MAX_TEXTURES) return 0;
+        id = g_next_tex_id++;
+    }
+    VkTexSlot *slot = &g_textures[id];
+
+    bool pot = ((w & (w - 1u)) == 0) && ((h & (h - 1u)) == 0);
+    uint32_t mips = 1;
+    if (gen_mipmaps && pot && (w > 1u || h > 1u)) {
+        uint32_t mx = w > h ? w : h;
+        while (mx > 1u) { mx >>= 1; mips++; }
+    }
+
+    bool is_reuse = true;
+    if (slot->image == VK_NULL_HANDLE || slot->w != w || slot->h != h || slot->mips != mips) {
+        if (slot->image != VK_NULL_HANDLE) {
+            vkQueueWaitIdle(g_queue);
+            destroy_tex_slot(slot);
+        }
+        VkImageUsageFlags extra = (mips > 1u) ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u;
+        if (!create_tex_image(slot, w, h, mips, extra)) return 0;
+        is_reuse = false;
+    }
+
+    upload_image_rgba(slot->image, w, h, mips, rgba, is_reuse);
     return id;
 }
 
@@ -530,85 +585,7 @@ void vk_renderer_upload_normal_map(uint32_t tex_id, uint32_t w, uint32_t h,
         recreated = true;
     }
 
-    VkDeviceSize sz = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
-    VkBuffer stg = VK_NULL_HANDLE;
-    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
-    if (!create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                       &stg, &stg_mem)) {
-        return;
-    }
-    void *mapped = NULL;
-    vkMapMemory(g_dev, stg_mem, 0, sz, 0, &mapped);
-    memcpy(mapped, rgba, (size_t)sz);
-    vkUnmapMemory(g_dev, stg_mem);
-
-    VkCommandBuffer cmd = begin_oneshot();
-    cmd_image_barrier(cmd, slot->nrm_image,
-                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                      0, mips);
-
-    VkBufferImageCopy region = {};
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageExtent.width = w;
-    region.imageExtent.height = h;
-    region.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(cmd, stg, slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    if (mips > 1u) {
-        int32_t mw = (int32_t)w, mh = (int32_t)h;
-        for (uint32_t lvl = 1; lvl < mips; lvl++) {
-            cmd_image_barrier(cmd, slot->nrm_image,
-                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                              lvl - 1, 1);
-            int32_t nw = mw > 1 ? mw / 2 : 1;
-            int32_t nh = mh > 1 ? mh / 2 : 1;
-            VkImageBlit blit = {};
-            blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            blit.srcSubresource.mipLevel = lvl - 1;
-            blit.srcSubresource.layerCount = 1;
-            blit.srcOffsets[1].x = mw;
-            blit.srcOffsets[1].y = mh;
-            blit.srcOffsets[1].z = 1;
-            blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            blit.dstSubresource.mipLevel = lvl;
-            blit.dstSubresource.layerCount = 1;
-            blit.dstOffsets[1].x = nw;
-            blit.dstOffsets[1].y = nh;
-            blit.dstOffsets[1].z = 1;
-            vkCmdBlitImage(cmd, slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           slot->nrm_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &blit, VK_FILTER_LINEAR);
-            cmd_image_barrier(cmd, slot->nrm_image,
-                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                              VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                              lvl - 1, 1);
-            mw = nw;
-            mh = nh;
-        }
-        cmd_image_barrier(cmd, slot->nrm_image,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                          mips - 1, 1);
-    } else {
-        cmd_image_barrier(cmd, slot->nrm_image,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                          0, 1);
-    }
-
-    end_oneshot(cmd);
-    vkDestroyBuffer(g_dev, stg, NULL);
-    vkFreeMemory(g_dev, stg_mem, NULL);
+    upload_image_rgba(slot->nrm_image, w, h, mips, rgba, !recreated);
 
     if (recreated) {
         for (uint32_t s = 0; s < 4; s++) {
@@ -1165,7 +1142,7 @@ static bool create_swapchain_objects(bool vsync) {
         atts[0].format = kHdrFmt;
         atts[0].samples = g_msaa_samples;
         atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        atts[0].storeOp = msaa ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1224,6 +1201,13 @@ static bool create_swapchain_objects(bool vsync) {
         rpi.dependencyCount = 2;
         rpi.pDependencies = deps;
         if (vkCreateRenderPass(g_dev, &rpi, NULL, &g_rp_3d) != VK_SUCCESS) return false;
+
+        /* Compatible resume render pass (LOAD_OP_LOAD) for mid-frame async texture uploads */
+        atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        atts[0].initialLayout = atts[0].finalLayout;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        atts[1].initialLayout = atts[1].finalLayout;
+        if (vkCreateRenderPass(g_dev, &rpi, NULL, &g_rp_3d_resume) != VK_SUCCESS) return false;
 
         /* Post-processing render passes: R8 (SSAO) & R16F (Bloom) */
         VkAttachmentDescription patt = {};
@@ -1598,6 +1582,12 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
                       &g_frames[i].vb, &g_frames[i].vb_mem);
         vkMapMemory(g_dev, g_frames[i].vb_mem, 0, VK_VB_CAPACITY, 0, (void **)&g_frames[i].vb_mapped);
         g_frames[i].vb_used = 0;
+
+        create_buffer(VK_TEX_STAGE_CAPACITY, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &g_frames[i].tex_stage, &g_frames[i].tex_stage_mem);
+        vkMapMemory(g_dev, g_frames[i].tex_stage_mem, 0, VK_TEX_STAGE_CAPACITY, 0, (void **)&g_frames[i].tex_stage_mapped);
+        g_frames[i].tex_stage_used = 0;
     }
 
     g_vk_ready = true;
@@ -1681,6 +1671,9 @@ void vk_renderer_shutdown(void) {
         if (g_frames[i].hud_stage_mapped) vkUnmapMemory(g_dev, g_frames[i].hud_stage_mem);
         if (g_frames[i].hud_stage) vkDestroyBuffer(g_dev, g_frames[i].hud_stage, NULL);
         if (g_frames[i].hud_stage_mem) vkFreeMemory(g_dev, g_frames[i].hud_stage_mem, NULL);
+        if (g_frames[i].tex_stage_mapped) vkUnmapMemory(g_dev, g_frames[i].tex_stage_mem);
+        if (g_frames[i].tex_stage) vkDestroyBuffer(g_dev, g_frames[i].tex_stage, NULL);
+        if (g_frames[i].tex_stage_mem) vkFreeMemory(g_dev, g_frames[i].tex_stage_mem, NULL);
         if (g_frames[i].img_avail) vkDestroySemaphore(g_dev, g_frames[i].img_avail, NULL);
         if (g_frames[i].render_done) vkDestroySemaphore(g_dev, g_frames[i].render_done, NULL);
         if (g_frames[i].in_flight) vkDestroyFence(g_dev, g_frames[i].in_flight, NULL);
@@ -1700,8 +1693,9 @@ void vk_renderer_shutdown(void) {
     if (g_post_sampler)   vkDestroySampler(g_dev, g_post_sampler, NULL);
     if (g_rp_post_r8)     vkDestroyRenderPass(g_dev, g_rp_post_r8, NULL);
     if (g_rp_post_hdr)    vkDestroyRenderPass(g_dev, g_rp_post_hdr, NULL);
-    if (g_rp_3d)  vkDestroyRenderPass(g_dev, g_rp_3d, NULL);
-    if (g_rp_hud) vkDestroyRenderPass(g_dev, g_rp_hud, NULL);
+    if (g_rp_3d)        vkDestroyRenderPass(g_dev, g_rp_3d, NULL);
+    if (g_rp_3d_resume) vkDestroyRenderPass(g_dev, g_rp_3d_resume, NULL);
+    if (g_rp_hud)       vkDestroyRenderPass(g_dev, g_rp_hud, NULL);
     for (int i = 0; i < 4; i++) {
         if (g_samplers[i]) vkDestroySampler(g_dev, g_samplers[i], NULL);
     }
@@ -1761,6 +1755,7 @@ void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h) {
     vkResetFences(g_dev, 1, &fr->in_flight);
     vkResetCommandBuffer(fr->cmd, 0);
     fr->vb_used = 0;
+    fr->tex_stage_used = 0;
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

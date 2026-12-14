@@ -122,7 +122,7 @@ static uint32_t create_com_object(CpuState *c, uint32_t vtable_base, uint32_t nu
             s_vt_count++;
         }
     }
-    uint32_t obj_va = win32_guest_alloc(c, 40u, true);
+    uint32_t obj_va = win32_guest_alloc(c, 48u, true);
     if (!obj_va) return 0;
     mem_w32(c, obj_va, vt_va);
     return obj_va;
@@ -311,10 +311,19 @@ static GLuint gl_bind_surface_texture(CpuState *c, uint32_t surf_va) {
                 const uint32_t *up_rgba = rgba;
                 uint32_t nrm_w = 0, nrm_h = 0;
                 const uint32_t *nrm_rgba = NULL;
-                tex_replace_process_ex(w, h, rgba, &up_w, &up_h, &up_rgba,
-                                       &nrm_w, &nrm_h, &nrm_rgba);
+                /* Dynamic animated atlases (re-uploaded 3+ times on the same surface) skip
+                 * 64 KB FNV-1a hashing unless texture dumping is actively enabled. */
+                uint32_t reup_cnt = mem_r32(c, surf_va + 44);
+                bool is_dyn_atlas = (tid != 0 && reup_cnt >= 2u);
+                if (!is_dyn_atlas || g_recomp_cfg.dump_textures) {
+                    tex_replace_process_ex(w, h, rgba, &up_w, &up_h, &up_rgba,
+                                           &nrm_w, &nrm_h, &nrm_rgba);
+                }
+                if (tid != 0 && reup_cnt < 1000u) {
+                    mem_w32(c, surf_va + 44, reup_cnt + 1u);
+                }
                 tid = vk_renderer_upload_texture(tid, up_w, up_h, up_rgba, true);
-                if (tid) {
+                if (tid && (!is_dyn_atlas || nrm_rgba != NULL)) {
                     vk_renderer_upload_normal_map(tid, nrm_w, nrm_h, nrm_rgba, true);
                 }
                 mem_w32(c, surf_va + 16, tid);
@@ -495,63 +504,80 @@ static void d3d_draw_primitives(CpuState *c, uint32_t ptype, uint32_t fvf,
             s_vk_vbuf = (VkDk2Vertex *)realloc(s_vk_vbuf, (size_t)s_vk_vcap * sizeof(VkDk2Vertex));
         }
         uint32_t out_n = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t vi = idx_va ? mem_r16(c, idx_va + i * 2u) : i;
-            if (vi >= vcnt) continue;
-            uint32_t vva = verts_va + vi * stride;
-            if ((uint64_t)vva + stride > c->mem_size) continue;
-            float sx, sy, sz, rhw = 1.0f;
-            memcpy(&sx, c->mem + vva + 0, 4);
-            memcpy(&sy, c->mem + vva + 4, 4);
-            memcpy(&sz, c->mem + vva + 8, 4);
-            if (sz < 0.0f) sz = 0.0f; else if (sz > 1.0f) sz = 1.0f;
-            if (has_rhw) memcpy(&rhw, c->mem + vva + 12, 4);
-            uint32_t cr = 255, cg = 255, cb = 255, ca = 255;
-            if (has_diff) {
-                uint32_t col = mem_r32(c, vva + diff_off);
-                cr = (col >> 16) & 0xFFu;
-                cg = (col >> 8)  & 0xFFu;
-                cb = col & 0xFFu;
-                ca = (col >> 24) & 0xFFu;
-            }
-            if (g_d3d_fog_enable && has_spec) {
-                uint32_t spec = mem_r32(c, vva + spec_off);
-                uint32_t fa = (spec >> 24) & 0xFFu;
-                uint32_t inv = 255u - fa;
-                cr = (cr * fa + fog_r * inv) / 255u;
-                cg = (cg * fa + fog_g * inv) / 255u;
-                cb = (cb * fa + fog_b * inv) / 255u;
-            }
-            if (!use_tex) {
-                uint32_t tfr = (g_d3d_tfactor >> 16) & 0xFFu;
-                uint32_t tfg = (g_d3d_tfactor >> 8)  & 0xFFu;
-                uint32_t tfb = g_d3d_tfactor & 0xFFu;
-                uint32_t tfa = (g_d3d_tfactor >> 24) & 0xFFu;
-                uint32_t ca1 = g_d3d_color_arg1 & 0xFu, ca2 = g_d3d_color_arg2 & 0xFu;
-                if ((g_d3d_color_op == 2u && ca1 == 3u) || (g_d3d_color_op == 3u && ca2 == 3u)) {
+        const bool do_spec_fog = (g_d3d_fog_enable && has_spec);
+        const bool do_uv       = (ntex > 0 && tid != 0);
+        const uint32_t tfr = (g_d3d_tfactor >> 16) & 0xFFu;
+        const uint32_t tfg = (g_d3d_tfactor >> 8)  & 0xFFu;
+        const uint32_t tfb =  g_d3d_tfactor        & 0xFFu;
+        const uint32_t tfa = (g_d3d_tfactor >> 24) & 0xFFu;
+        const uint32_t ca1 = g_d3d_color_arg1 & 0xFu, ca2 = g_d3d_color_arg2 & 0xFu;
+        const uint32_t aa1 = g_d3d_alpha_arg1 & 0xFu, aa2 = g_d3d_alpha_arg2 & 0xFu;
+        const int tf_col_mode = (!use_tex)
+            ? (((g_d3d_color_op == 2u && ca1 == 3u) || (g_d3d_color_op == 3u && ca2 == 3u)) ? 1
+               : ((g_d3d_color_op == 4u && (ca1 == 3u || ca2 == 3u)) ? 2 : 0))
+            : 0;
+        const int tf_alp_mode = (!use_tex)
+            ? (((g_d3d_alpha_op == 2u && aa1 == 3u) || (g_d3d_alpha_op == 3u && aa2 == 3u)) ? 1
+               : ((g_d3d_alpha_op == 4u && (aa1 == 3u || aa2 == 3u)) ? 2 : 0))
+            : 0;
+        const bool vbuf_safe = ((uint64_t)verts_va + (uint64_t)vcnt * stride <= c->mem_size);
+        const bool ibuf_safe = (!idx_va) || ((uint64_t)idx_va + (uint64_t)count * 2u <= c->mem_size);
+        const uint8_t  * __restrict__ vbase = c->mem + verts_va;
+        const uint16_t * __restrict__ ibase = (idx_va && ibuf_safe) ? (const uint16_t *)(c->mem + idx_va) : NULL;
+        const float inv255 = 1.0f / 255.0f;
+
+        if (vbuf_safe && ibuf_safe) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t vi = ibase ? (uint32_t)ibase[i] : i;
+                if (__builtin_expect(vi >= vcnt, 0)) continue;
+                const uint8_t *vp = vbase + (size_t)vi * stride;
+                float sx, sy, sz, rhw = 1.0f;
+                memcpy(&sx, vp + 0, 4);
+                memcpy(&sy, vp + 4, 4);
+                memcpy(&sz, vp + 8, 4);
+                if (sz < 0.0f) sz = 0.0f; else if (sz > 1.0f) sz = 1.0f;
+                if (has_rhw) memcpy(&rhw, vp + 12, 4);
+                uint32_t cr = 255u, cg = 255u, cb = 255u, ca = 255u;
+                if (has_diff) {
+                    uint32_t col;
+                    memcpy(&col, vp + diff_off, 4);
+                    cr = (col >> 16) & 0xFFu;
+                    cg = (col >> 8)  & 0xFFu;
+                    cb =  col        & 0xFFu;
+                    ca = (col >> 24) & 0xFFu;
+                }
+                if (do_spec_fog) {
+                    uint32_t spec;
+                    memcpy(&spec, vp + spec_off, 4);
+                    uint32_t fa = (spec >> 24) & 0xFFu;
+                    uint32_t inv = 255u - fa;
+                    cr = (cr * fa + fog_r * inv) / 255u;
+                    cg = (cg * fa + fog_g * inv) / 255u;
+                    cb = (cb * fa + fog_b * inv) / 255u;
+                }
+                if (tf_col_mode == 1) {
                     cr = tfr; cg = tfg; cb = tfb;
-                } else if (g_d3d_color_op == 4u && (ca1 == 3u || ca2 == 3u)) {
+                } else if (tf_col_mode == 2) {
                     cr = (cr * tfr) / 255u; cg = (cg * tfg) / 255u; cb = (cb * tfb) / 255u;
                 }
-                uint32_t aa1 = g_d3d_alpha_arg1 & 0xFu, aa2 = g_d3d_alpha_arg2 & 0xFu;
-                if ((g_d3d_alpha_op == 2u && aa1 == 3u) || (g_d3d_alpha_op == 3u && aa2 == 3u)) {
+                if (tf_alp_mode == 1) {
                     ca = tfa;
-                } else if (g_d3d_alpha_op == 4u && (aa1 == 3u || aa2 == 3u)) {
+                } else if (tf_alp_mode == 2) {
                     ca = (ca * tfa) / 255u;
                 }
+                float u = 0.0f, v = 0.0f;
+                if (do_uv) {
+                    memcpy(&u, vp + tex_off + 0, 4);
+                    memcpy(&v, vp + tex_off + 4, 4);
+                }
+                VkDk2Vertex *ov = &s_vk_vbuf[out_n++];
+                ov->x = sx; ov->y = sy; ov->z = sz; ov->rhw = rhw;
+                ov->r = (float)cr * inv255;
+                ov->g = (float)cg * inv255;
+                ov->b = (float)cb * inv255;
+                ov->a = (float)ca * inv255;
+                ov->u = u; ov->v = v;
             }
-            float u = 0.0f, v = 0.0f;
-            if (ntex > 0 && tid) {
-                memcpy(&u, c->mem + vva + tex_off + 0, 4);
-                memcpy(&v, c->mem + vva + tex_off + 4, 4);
-            }
-            VkDk2Vertex *ov = &s_vk_vbuf[out_n++];
-            ov->x = sx; ov->y = sy; ov->z = sz; ov->rhw = has_rhw ? rhw : 1.0f;
-            ov->r = (float)cr * (1.0f / 255.0f);
-            ov->g = (float)cg * (1.0f / 255.0f);
-            ov->b = (float)cb * (1.0f / 255.0f);
-            ov->a = (float)ca * (1.0f / 255.0f);
-            ov->u = u; ov->v = v;
         }
 
         VkDk2DrawState st;

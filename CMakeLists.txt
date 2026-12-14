@@ -154,6 +154,15 @@ target_compile_options(dk2_recomp PRIVATE
     -Wno-missing-field-initializers
     $<$<COMPILE_LANGUAGE:C>:-Wno-parentheses-equality>
 )
+if(CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(dk2_recomp PRIVATE -flto=thin)
+        target_link_options(dk2_recomp PRIVATE -flto=thin -fuse-ld=lld)
+    else()
+        target_compile_options(dk2_recomp PRIVATE -flto=auto)
+        target_link_options(dk2_recomp PRIVATE -flto=auto)
+    endif()
+endif()
 
 if(DK2_DISABLE_BORDER_SCROLL)
     target_compile_definitions(dk2_recomp PRIVATE DK2_DISABLE_BORDER_SCROLL=1)
