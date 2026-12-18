@@ -2,6 +2,7 @@ build/
 generated/
 textures/
 tools/dk2-lifter/target/
+tools/dk2-launcher/target/
 *.log
 *.ppm
 *.sav

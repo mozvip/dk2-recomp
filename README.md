@@ -84,7 +84,16 @@ Static x86-32-to-C11 recompiler and native Linux SDL2 / OpenGL / Vulkan runtime 
 - `cmake` (≥ 3.20), `ninja`, `clang` (or `gcc`)
 - Development packages: `sdl2`, `opengl`, `vulkan` + `glslc`, `ffmpeg` (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`), `libpng`
 
-### Quick Start
+### Quick Start (GUI Launcher — Recommended)
+
+Launch the native Rust build & play UI (`tools/dk2-launcher/`) to pick your Dungeon Keeper 2 folder, check dependencies, lift `DKII.EXE`, compile the native binary, configure Vulkan / Path Tracing options, and play in one click:
+
+```bash
+cd tools/dk2-launcher
+cargo run --release
+```
+
+### Quick Start (Command Line)
 
 ```bash
 # 1. Lift DKII.EXE into generated/ C sources
