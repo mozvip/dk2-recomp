@@ -78,12 +78,18 @@ impl Default for LauncherConfig {
 
 impl LauncherConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(target_os = "windows")]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("dk2-recomp").join("launcher.json");
+            }
+        }
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
                 return PathBuf::from(xdg).join("dk2-recomp").join("launcher.json");
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             return PathBuf::from(home)
                 .join(".config")
                 .join("dk2-recomp")
@@ -218,18 +224,26 @@ pub fn detect_game_dir() -> Option<PathBuf> {
         return Some(found);
     }
 
-    /* 2. Common GOG / Heroic / Lutris / Wine locations */
-    let home = std::env::var("HOME").ok()?;
-    let h = PathBuf::from(home);
-    let candidates = [
-        h.join("Games/Heroic/Dungeon Keeper 2"),
-        h.join("Games/dungeon-keeper-2"),
-        h.join("Games/Dungeon Keeper 2"),
-        h.join("GOG Games/Dungeon Keeper 2"),
-        h.join(".wine/drive_c/GOG Games/Dungeon Keeper 2"),
-        h.join(".wine/drive_c/Program Files (x86)/Bullfrog/Dungeon Keeper 2"),
-        h.join(".wine/drive_c/Program Files/Bullfrog/Dungeon Keeper 2"),
-    ];
+    /* 2. Common GOG / Heroic / Lutris / Wine / Windows locations */
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(PathBuf::from(r"C:\GOG Games\Dungeon Keeper 2"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\GOG Galaxy\Games\Dungeon Keeper 2"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\Bullfrog\Dungeon Keeper 2"));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        candidates.extend([
+            h.join("Games/Heroic/Dungeon Keeper 2"),
+            h.join("Games/dungeon-keeper-2"),
+            h.join("Games/Dungeon Keeper 2"),
+            h.join("GOG Games/Dungeon Keeper 2"),
+            h.join(".wine/drive_c/GOG Games/Dungeon Keeper 2"),
+            h.join(".wine/drive_c/Program Files (x86)/Bullfrog/Dungeon Keeper 2"),
+            h.join(".wine/drive_c/Program Files/Bullfrog/Dungeon Keeper 2"),
+        ]);
+    }
     for c in candidates {
         if find_dk2_exe(&c).is_some() {
             return Some(c);
@@ -239,15 +253,23 @@ pub fn detect_game_dir() -> Option<PathBuf> {
 }
 
 fn detect_steam_game_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let h = PathBuf::from(home);
-    let steam_roots = [
-        h.join(".local/share/Steam"),
-        h.join(".steam/steam"),
-        h.join(".steam/root"),
-        h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-        h.join("snap/steam/common/.local/share/Steam"),
-    ];
+    let mut steam_roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        steam_roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+        steam_roots.push(PathBuf::from(r"C:\Program Files\Steam"));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = PathBuf::from(home);
+        steam_roots.extend([
+            h.join(".local/share/Steam"),
+            h.join(".steam/steam"),
+            h.join(".steam/root"),
+            h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+            h.join("snap/steam/common/.local/share/Steam"),
+            h.join("Library/Application Support/Steam"),
+        ]);
+    }
 
     let mut libraries: Vec<PathBuf> = Vec::new();
     for root in &steam_roots {

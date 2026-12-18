@@ -1,0 +1,163 @@
+name: Build Binaries (Linux, Windows, macOS)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tools:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            ext: ""
+            archive_ext: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            ext: ".exe"
+            archive_ext: zip
+          - os: macos-latest
+            target_name: macos-arm64
+            ext: ""
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            tools/dk2-lifter/target/
+            tools/dk2-launcher/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/dk2-lifter/Cargo.lock', 'tools/dk2-launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Build dk2-lifter (release)
+        working-directory: tools/dk2-lifter
+        run: cargo build --release
+
+      - name: Build dk2-launcher (release)
+        working-directory: tools/dk2-launcher
+        run: cargo build --release
+
+      - name: Package binaries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          STAGE="dk2-recomp-tools-${{ matrix.target_name }}"
+          mkdir -p "$STAGE"
+          cp "tools/dk2-lifter/target/release/dk2-lifter" "$STAGE/"
+          cp "tools/dk2-launcher/target/release/dk2-launcher" "$STAGE/"
+          chmod +x "$STAGE/dk2-lifter" "$STAGE/dk2-launcher"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dk2-recomp-tools-${{ matrix.target_name }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "tools/dk2-lifter/target/release/dk2-lifter.exe" "$stage/"
+          Copy-Item "tools/dk2-launcher/target/release/dk2-launcher.exe" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dk2-recomp-tools-${{ matrix.target_name }}
+          path: dk2-recomp-tools-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+
+  verify-shaders:
+    name: Verify Vulkan Shaders (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install glslc (shaderc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc || sudo apt-get install -y glslang-tools
+
+      - name: Compile all Vulkan GLSL shaders
+        run: |
+          mkdir -p /tmp/spv
+          if command -v glslc >/dev/null 2>&1; then
+            glslc runtime/shaders/dk2.vert -o /tmp/spv/dk2.vert.spv
+            glslc runtime/shaders/dk2.frag -o /tmp/spv/dk2.frag.spv
+            glslc runtime/shaders/post_fullscreen.vert -o /tmp/spv/post_fullscreen.vert.spv
+            glslc runtime/shaders/post_ssao.frag -o /tmp/spv/post_ssao.frag.spv
+            glslc -DUSE_MSAA_DEPTH=1 runtime/shaders/post_ssao.frag -o /tmp/spv/post_ssao_ms.frag.spv
+            glslc runtime/shaders/post_ssao_blur.frag -o /tmp/spv/post_ssao_blur.frag.spv
+            glslc -DUSE_MSAA_DEPTH=1 runtime/shaders/post_ssao_blur.frag -o /tmp/spv/post_ssao_blur_ms.frag.spv
+            glslc runtime/shaders/post_bloom.frag -o /tmp/spv/post_bloom.frag.spv
+            glslc runtime/shaders/post_composite.frag -o /tmp/spv/post_composite.frag.spv
+            glslc --target-env=vulkan1.2 runtime/shaders/rt_trace.comp -o /tmp/spv/rt_trace.comp.spv
+            glslc --target-env=vulkan1.2 runtime/shaders/rt_temporal.comp -o /tmp/spv/rt_temporal.comp.spv
+            glslc --target-env=vulkan1.2 runtime/shaders/rt_denoise.comp -o /tmp/spv/rt_denoise.comp.spv
+          else
+            glslangValidator -V runtime/shaders/dk2.vert -o /tmp/spv/dk2.vert.spv
+            glslangValidator -V runtime/shaders/dk2.frag -o /tmp/spv/dk2.frag.spv
+            glslangValidator -V runtime/shaders/post_fullscreen.vert -o /tmp/spv/post_fullscreen.vert.spv
+            glslangValidator -V runtime/shaders/post_ssao.frag -o /tmp/spv/post_ssao.frag.spv
+            glslangValidator -V -DUSE_MSAA_DEPTH=1 runtime/shaders/post_ssao.frag -o /tmp/spv/post_ssao_ms.frag.spv
+            glslangValidator -V runtime/shaders/post_ssao_blur.frag -o /tmp/spv/post_ssao_blur.frag.spv
+            glslangValidator -V -DUSE_MSAA_DEPTH=1 runtime/shaders/post_ssao_blur.frag -o /tmp/spv/post_ssao_blur_ms.frag.spv
+            glslangValidator -V runtime/shaders/post_bloom.frag -o /tmp/spv/post_bloom.frag.spv
+            glslangValidator -V runtime/shaders/post_composite.frag -o /tmp/spv/post_composite.frag.spv
+            glslangValidator -V --target-env vulkan1.2 runtime/shaders/rt_trace.comp -o /tmp/spv/rt_trace.comp.spv
+            glslangValidator -V --target-env vulkan1.2 runtime/shaders/rt_temporal.comp -o /tmp/spv/rt_temporal.comp.spv
+            glslangValidator -V --target-env vulkan1.2 runtime/shaders/rt_denoise.comp -o /tmp/spv/rt_denoise.comp.spv
+          fi
+
+  release:
+    name: Publish GitHub Release
+    needs: [ build-tools, verify-shaders ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
