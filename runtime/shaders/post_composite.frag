@@ -3,12 +3,13 @@
 layout(set = 0, binding = 0) uniform sampler2D u_scene;
 layout(set = 0, binding = 1) uniform sampler2D u_ao;
 layout(set = 0, binding = 2) uniform sampler2D u_bloom;
+layout(set = 0, binding = 3) uniform sampler2D u_rt;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 layout(push_constant) uniform PC {
-    vec4 params0; // x=ssao_strength, y=bloom_strength, z=unused, w=unused
+    vec4 params0; // x=ssao_strength, y=bloom_strength, z=rt_ao_strength, w=rt_gi_refl_enable
     vec4 params1;
 } pc;
 
@@ -19,6 +20,30 @@ void main() {
         float ao = texture(u_ao, v_uv).r;
         // Apply contact darkening smoothly
         col *= mix(1.0, ao, clamp(pc.params0.x, 0.0, 1.0));
+    }
+
+    if (pc.params0.z > 0.001 || pc.params0.w > 0.5) {
+        vec4 rt = texture(u_rt, v_uv);
+        if (pc.params0.w > 1.5) {
+            // Full Path Tracing mode with full-res albedo remodulation:
+            // rt.rgb = denoised lighting irradiance, rt.a = smooth DK2 vertex lighting luma
+            float irrad_sum = rt.r + rt.g + rt.b;
+            if (irrad_sum > 0.002) {
+                vec3 full_albedo = clamp(col / max(rt.a, 0.14), vec3(0.0), vec3(1.6));
+                vec3 pt_hdr = full_albedo * rt.rgb;
+                // Soft ACES-like filmic tone map preserving crisp HD textures and bright highlights
+                vec3 pt_tm = (pt_hdr * (2.51 * pt_hdr + 0.03)) / (pt_hdr * (2.43 * pt_hdr + 0.59) + 0.14);
+                col = pt_tm;
+            }
+        } else {
+            if (pc.params0.z > 0.001) {
+                col *= mix(1.0, clamp(rt.a, 0.0, 1.0), clamp(pc.params0.z, 0.0, 1.0));
+            }
+            if (pc.params0.w > 0.5) {
+                // Hybrid RT mode: soft HDR blend for NEE direct light + multi-bounce GI + reflections
+                col = col + rt.rgb * (1.0 - col * 0.25);
+            }
+        }
     }
 
     if (pc.params0.y > 0.001) {

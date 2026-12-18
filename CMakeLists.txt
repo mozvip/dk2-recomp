@@ -71,6 +71,24 @@ add_custom_command(
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_composite.frag"
     COMMENT "Compiling Vulkan Composite shader"
 )
+add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/rt_trace_comp_spv.inc"
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.2 -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_trace.comp" -o "${CMAKE_BINARY_DIR}/generated_shaders/rt_trace_comp_spv.inc"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_trace.comp"
+    COMMENT "Compiling Vulkan Ray-Query compute shader rt_trace.comp"
+)
+add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/rt_temporal_comp_spv.inc"
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.2 -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_temporal.comp" -o "${CMAKE_BINARY_DIR}/generated_shaders/rt_temporal_comp_spv.inc"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_temporal.comp"
+    COMMENT "Compiling Vulkan RT Temporal SVGF compute shader rt_temporal.comp"
+)
+add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/rt_denoise_comp_spv.inc"
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.2 -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_denoise.comp" -o "${CMAKE_BINARY_DIR}/generated_shaders/rt_denoise_comp_spv.inc"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/rt_denoise.comp"
+    COMMENT "Compiling Vulkan RT Denoise compute shader rt_denoise.comp"
+)
 
 add_library(imgui STATIC
     third_party/imgui/imgui.cpp
@@ -104,6 +122,7 @@ add_executable(dk2_recomp
     runtime/src/win32_movie.c
     runtime/src/tex_replace.c
     runtime/src/vk_renderer.c
+    runtime/src/vk_raytrace.c
     runtime/src/recomp_overlay.cpp
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_vert_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_frag_spv.inc"
@@ -114,6 +133,9 @@ add_executable(dk2_recomp
     "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_ms_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_bloom_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_composite_frag_spv.inc"
+    "${CMAKE_BINARY_DIR}/generated_shaders/rt_trace_comp_spv.inc"
+    "${CMAKE_BINARY_DIR}/generated_shaders/rt_temporal_comp_spv.inc"
+    "${CMAKE_BINARY_DIR}/generated_shaders/rt_denoise_comp_spv.inc"
     ${GENERATED_SOURCES}
 )
 

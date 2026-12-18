@@ -469,6 +469,17 @@ static void d3d_draw_primitives(CpuState *c, uint32_t ptype, uint32_t fvf,
     }
 
     if (vk_renderer_is_enabled()) {
+        if (first_draw && c && c->mem && 0x00760b04u <= c->mem_size) {
+            VkDk2Camera cam = {0};
+            memcpy(cam.pos, c->mem + 0x00760ab8u, 3 * sizeof(float));
+            memcpy(cam.rot, c->mem + 0x00760ac4u, 9 * sizeof(float));
+            memcpy(&cam.proj_scale, c->mem + 0x00760ae8u, sizeof(float));
+            memcpy(&cam.cx,         c->mem + 0x00760afcu, sizeof(float));
+            memcpy(&cam.cy,         c->mem + 0x00760b00u, sizeof(float));
+            cam.valid = (cam.proj_scale > 10.0f && cam.proj_scale < 100000.0f &&
+                         cam.cx > 0.0f && cam.cy > 0.0f);
+            vk_renderer_set_camera(&cam);
+        }
         uint32_t tid = 0;
         if (g_d3d_cur_tex) {
             uint32_t surf_va = mem_r32(c, g_d3d_cur_tex + 4);

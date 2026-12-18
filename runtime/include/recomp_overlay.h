@@ -45,6 +45,17 @@ typedef struct RecompConfig {
     bool  vk_water_enabled;      /* Procedural animated water ripples/Fresnel/caustics (Vulkan only) */
     float vk_water_strength;     /* 0.0..2.0 water effect intensity */
 
+    /* Vulkan Hardware Ray Tracing (VK_KHR_ray_query) */
+    bool  vk_rt_enabled;         /* Hardware ray-traced lighting & reflections */
+    bool  vk_rt_full_pt;         /* Full Path Tracing mode (replaces baked vertex lighting) */
+    bool  vk_rt_temporal;        /* Temporal SVGF reprojection & accumulation */
+    float vk_rt_ao_strength;     /* 0.0..1.0 RTAO contact shadow intensity */
+    float vk_rt_gi_strength;     /* 0.0..2.0 multi-bounce diffuse GI intensity */
+    float vk_rt_refl_strength;   /* 0.0..1.5 glossy/water reflection intensity */
+    float vk_rt_direct_strength; /* 0.0..2.0 NEE dynamic point light & soft shadow intensity */
+    int   vk_rt_spp;             /* 1..8 rays per pixel (half-res) */
+    int   vk_rt_bounces;         /* 1..4 path tracing bounce depth */
+
     /* Overlay */
     bool  show_fps_hud;          /* Show compact FPS/frametime HUD when F10 menu is closed */
 } RecompConfig;

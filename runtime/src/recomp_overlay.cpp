@@ -43,6 +43,15 @@ RecompConfig g_recomp_cfg = {
     /* vk_pbr_spec           */ 0.65f,
     /* vk_water_enabled      */ true,
     /* vk_water_strength     */ 1.0f,
+    /* vk_rt_enabled         */ true,
+    /* vk_rt_full_pt         */ false,
+    /* vk_rt_temporal        */ true,
+    /* vk_rt_ao_strength     */ 0.70f,
+    /* vk_rt_gi_strength     */ 0.65f,
+    /* vk_rt_refl_strength   */ 0.55f,
+    /* vk_rt_direct_strength */ 0.85f,
+    /* vk_rt_spp             */ 2,
+    /* vk_rt_bounces         */ 2,
     /* show_fps_hud          */ false,
 };
 
@@ -139,6 +148,15 @@ static void reset_defaults(void) {
     g_recomp_cfg.vk_pbr_spec           = 0.65f;
     g_recomp_cfg.vk_water_enabled      = true;
     g_recomp_cfg.vk_water_strength     = 1.0f;
+    g_recomp_cfg.vk_rt_enabled         = true;
+    g_recomp_cfg.vk_rt_full_pt         = false;
+    g_recomp_cfg.vk_rt_temporal        = true;
+    g_recomp_cfg.vk_rt_ao_strength     = 0.70f;
+    g_recomp_cfg.vk_rt_gi_strength     = 0.65f;
+    g_recomp_cfg.vk_rt_refl_strength   = 0.55f;
+    g_recomp_cfg.vk_rt_direct_strength = 0.85f;
+    g_recomp_cfg.vk_rt_spp             = 2;
+    g_recomp_cfg.vk_rt_bounces         = 2;
 }
 
 extern "C" void recomp_config_init(void) {
@@ -166,6 +184,12 @@ extern "C" void recomp_config_init(void) {
     }
     if ((v = std::getenv("DK2_SSAO")) && *v) {
         g_recomp_cfg.vk_ssao_enabled = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_RT")) && *v) {
+        g_recomp_cfg.vk_rt_enabled = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_PT")) && *v) {
+        g_recomp_cfg.vk_rt_full_pt = (std::atoi(v) != 0);
     }
     if ((v = std::getenv("DK2_BLOOM")) && *v) {
         g_recomp_cfg.vk_bloom_enabled = (std::atoi(v) != 0);
@@ -595,6 +619,39 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                             ImGui::SetNextItemWidth(200.0f);
                             ImGui::SliderFloat("Bloom Threshold", &g_recomp_cfg.vk_bloom_threshold, 0.15f, 0.95f, "%.2f");
                             ImGui::Unindent(16.0f);
+                        }
+                        ImGui::Separator();
+                        if (vk_renderer_rt_is_supported()) {
+                            ImGui::Checkbox("Hardware Ray Tracing (BVH + Ray Query)", &g_recomp_cfg.vk_rt_enabled);
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Builds a per-frame Vulkan BLAS/TLAS from DK2's 3D geometry\nand traces RTAO, 1-bounce colored GI, and glossy/water reflections.");
+                            }
+                            if (g_recomp_cfg.vk_rt_enabled) {
+                                ImGui::Indent(16.0f);
+                                ImGui::Checkbox("Full Path Tracing Mode", &g_recomp_cfg.vk_rt_full_pt);
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Replaces DK2's baked vertex lighting with multi-bounce\npath-traced direct lights, soft shadows, GI, and reflections.");
+                                }
+                                ImGui::Checkbox("Temporal SVGF Denoiser", &g_recomp_cfg.vk_rt_temporal);
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderFloat("RT AO Strength", &g_recomp_cfg.vk_rt_ao_strength, 0.0f, 1.0f, "%.2f");
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderFloat("RT Direct Lights", &g_recomp_cfg.vk_rt_direct_strength, 0.0f, 2.0f, "%.2f");
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderFloat("RT GI Bounce", &g_recomp_cfg.vk_rt_gi_strength, 0.0f, 2.0f, "%.2f");
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderFloat("RT Reflections", &g_recomp_cfg.vk_rt_refl_strength, 0.0f, 1.5f, "%.2f");
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderInt("RT Rays / Pixel", &g_recomp_cfg.vk_rt_spp, 1, 8);
+                                ImGui::SetNextItemWidth(200.0f);
+                                ImGui::SliderInt("PT Max Bounces", &g_recomp_cfg.vk_rt_bounces, 1, 4);
+                                ImGui::TextDisabled("BVH Triangles: %u  |  Dynamic Lights: %u",
+                                                    vk_renderer_rt_get_tri_count(),
+                                                    vk_renderer_rt_get_light_count());
+                                ImGui::Unindent(16.0f);
+                            }
+                        } else {
+                            ImGui::TextDisabled("Hardware Ray Tracing: unavailable on this GPU/driver.");
                         }
                     }
                 }

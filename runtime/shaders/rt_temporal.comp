@@ -1,0 +1,116 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly  image2D u_cur_raw;
+layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D u_cur_gbuf;
+layout(set = 0, binding = 2, rgba16f) uniform readonly  image2D u_prev_hist;
+layout(set = 0, binding = 3, rgba16f) uniform readonly  image2D u_prev_gbuf;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_out_hist;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_out_gbuf;
+
+layout(set = 0, binding = 6, std140) uniform RtCamUBO {
+    vec4 cur_pos;      // xyz = cur cam world pos, w = cur proj_scale
+    vec4 cur_r0;       // xyz = cur R^T row 0, w = cur cx
+    vec4 cur_r1;       // xyz = cur R^T row 1, w = cur cy
+    vec4 cur_r2;       // xyz = cur R^T row 2, w = temporal_valid (1.0 or 0.0)
+    vec4 prev_pos;     // xyz = prev cam world pos, w = prev proj_scale
+    vec4 prev_r0;      // xyz = prev R^T row 0, w = prev cx
+    vec4 prev_r1;      // xyz = prev R^T row 1, w = prev cy
+    vec4 prev_r2;      // xyz = prev R^T row 2, w = temporal_alpha
+    vec4 vp_rect;      // x=vp_x0_uv, y=vp_y0_uv, z=vp_w_uv, w=vp_h_uv
+    vec4 fb_and_rt;    // x=fb_w, y=fb_h, z=rt_w, w=rt_h
+} ubo;
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz  = ivec2(ubo.fb_and_rt.zw);
+    if (pix.x >= sz.x || pix.y >= sz.y) return;
+
+    vec4 cur_c = imageLoad(u_cur_raw,  pix);
+    vec4 cur_g = imageLoad(u_cur_gbuf, pix);
+
+    // Always copy current gbuf to history gbuf for next frame
+    imageStore(u_out_gbuf, pix, cur_g);
+
+    if (cur_g.w <= 0.0001 || ubo.cur_r2.w < 0.5) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
+    // Reconstruct current world-space hit position
+    vec2 uv    = (vec2(pix) + 0.5) / ubo.fb_and_rt.zw;
+    vec2 fb_uv = (uv - ubo.vp_rect.xy) / max(ubo.vp_rect.zw, vec2(1e-5));
+    vec2 fb_px = fb_uv * ubo.fb_and_rt.xy;
+    float inv_ps = 1.0 / max(ubo.cur_pos.w, 1.0);
+    vec3 vdir = normalize(vec3((fb_px.x - ubo.cur_r0.w) * inv_ps,
+                               (fb_px.y - ubo.cur_r1.w) * inv_ps,
+                               1.0));
+    vec3 ray_dir = normalize(vec3(dot(ubo.cur_r0.xyz, vdir),
+                                  dot(ubo.cur_r1.xyz, vdir),
+                                  dot(ubo.cur_r2.xyz, vdir)));
+
+    vec3 P_world = ubo.cur_pos.xyz + ray_dir * cur_g.w;
+
+    // Project P_world into previous frame using prev_R * (P_world - prev_cam_pos)
+    // Note: prev_r0/r1/r2 are rows of prev_R^T, so columns of prev_R^T = rows of prev_R
+    vec3 d = P_world - ubo.prev_pos.xyz;
+    vec3 prev_view = vec3(
+        ubo.prev_r0.x * d.x + ubo.prev_r1.x * d.y + ubo.prev_r2.x * d.z,
+        ubo.prev_r0.y * d.x + ubo.prev_r1.y * d.y + ubo.prev_r2.y * d.z,
+        ubo.prev_r0.z * d.x + ubo.prev_r1.z * d.y + ubo.prev_r2.z * d.z
+    );
+
+    if (prev_view.z <= 0.01) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
+    float prev_inv_z = ubo.prev_pos.w / prev_view.z;
+    vec2 prev_fb_px = vec2(prev_view.x * prev_inv_z + ubo.prev_r0.w,
+                           prev_view.y * prev_inv_z + ubo.prev_r1.w);
+    vec2 prev_fb_uv = prev_fb_px / max(ubo.fb_and_rt.xy, vec2(1.0));
+    vec2 prev_uv    = ubo.vp_rect.xy + prev_fb_uv * ubo.vp_rect.zw;
+
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
+    ivec2 prev_pix = clamp(ivec2(prev_uv * ubo.fb_and_rt.zw), ivec2(0), sz - ivec2(1));
+    vec4 prev_g = imageLoad(u_prev_gbuf, prev_pix);
+    if (prev_g.w <= 0.0001) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
+    // Disocclusion check: world normal similarity + relative depth similarity
+    float ndot = dot(cur_g.xyz, prev_g.xyz);
+    float drel = abs(prev_view.z - prev_g.w) / max(cur_g.w, 0.5);
+    if (ndot < 0.88 || drel > 0.16) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
+    // 3x3 neighborhood variance clamping (anti-ghosting for moving creatures & flickering torches)
+    vec4 m1 = vec4(0.0);
+    vec4 m2 = vec4(0.0);
+    float cnt = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(pix + ivec2(dx, dy), ivec2(0), sz - ivec2(1));
+            vec4 c = imageLoad(u_cur_raw, q);
+            m1 += c;
+            m2 += c * c;
+            cnt += 1.0;
+        }
+    }
+    vec4 mean  = m1 / cnt;
+    vec4 sigma = sqrt(max(m2 / cnt - mean * mean, vec4(0.0)));
+    vec4 prev_c = imageLoad(u_prev_hist, prev_pix);
+    prev_c = clamp(prev_c, mean - sigma * 1.65, mean + sigma * 1.65);
+
+    float alpha = clamp(ubo.prev_r2.w, 0.05, 1.0);
+    vec4 blended = mix(prev_c, cur_c, alpha);
+    imageStore(u_out_hist, pix, blended);
+}

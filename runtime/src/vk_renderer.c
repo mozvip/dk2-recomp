@@ -1,4 +1,5 @@
 #include "vk_renderer.h"
+#include "vk_raytrace.h"
 #include "recomp_overlay.h"
 #include "win32_hle.h"
 
@@ -77,6 +78,8 @@ typedef struct {
     VkDeviceMemory  nrm_memory;
     VkImageView     nrm_view;
     uint32_t        nrm_w, nrm_h, nrm_mips;
+    float           avg_rgb[3]; /* Average albedo for RT bounce/reflection shading */
+    bool            is_emissive;/* Heuristic emissive flag (lava/fire) for RT GI */
     VkDescriptorSet sets[4]; /* [wrap_u * 2 + wrap_v] */
 } VkTexSlot;
 
@@ -106,6 +109,8 @@ typedef struct {
 
 static bool             g_vk_enabled      = false;
 static bool             g_vk_ready        = false;
+static bool             g_rt_supported    = false;
+static VkDk2Camera      g_cur_cam         = {0};
 static SDL_Window      *g_vk_win          = NULL;
 static VkInstance       g_inst            = VK_NULL_HANDLE;
 static VkSurfaceKHR     g_surface         = VK_NULL_HANDLE;
@@ -199,6 +204,26 @@ bool vk_renderer_is_enabled(void) {
 
 void vk_renderer_set_enabled(bool enable) {
     g_vk_enabled = enable;
+}
+
+void vk_renderer_set_camera(const VkDk2Camera *cam) {
+    if (cam) g_cur_cam = *cam;
+    else     memset(&g_cur_cam, 0, sizeof(g_cur_cam));
+    if (vk_rt_is_ready()) {
+        vk_rt_set_camera(g_frame_idx, &g_cur_cam);
+    }
+}
+
+bool vk_renderer_rt_is_supported(void) {
+    return g_rt_supported && vk_rt_is_ready();
+}
+
+uint32_t vk_renderer_rt_get_tri_count(void) {
+    return vk_rt_get_last_tri_count();
+}
+
+uint32_t vk_renderer_rt_get_light_count(void) {
+    return vk_rt_get_last_light_count();
 }
 
 static uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags props) {
@@ -541,6 +566,34 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
     }
 
     upload_image_rgba(slot->image, w, h, mips, rgba, is_reuse);
+
+    /* Compute fast subsampled average RGB & lava/fire emissive hint for RT bounce lighting */
+    {
+        uint32_t total = w * h;
+        uint32_t step = (total > 256u) ? (total / 256u) : 1u;
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        uint32_t cnt = 0;
+        for (uint32_t i = 0; i < total; i += step) {
+            uint32_t px = rgba[i];
+            uint32_t a = (px >> 24) & 0xFFu;
+            if (a < 32u) continue;
+            sr += (double)(px & 0xFFu);
+            sg += (double)((px >> 8) & 0xFFu);
+            sb += (double)((px >> 16) & 0xFFu);
+            cnt++;
+        }
+        if (cnt > 0u) {
+            double inv = 1.0 / ((double)cnt * 255.0);
+            slot->avg_rgb[0] = (float)(sr * inv);
+            slot->avg_rgb[1] = (float)(sg * inv);
+            slot->avg_rgb[2] = (float)(sb * inv);
+        } else {
+            slot->avg_rgb[0] = slot->avg_rgb[1] = slot->avg_rgb[2] = 0.5f;
+        }
+        slot->is_emissive = (slot->avg_rgb[0] > 0.52f &&
+                             slot->avg_rgb[0] > slot->avg_rgb[2] * 2.1f &&
+                             slot->avg_rgb[1] > 0.14f);
+    }
     return id;
 }
 
@@ -885,8 +938,8 @@ static void init_post_pipelines_once(void) {
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     vkCreateSampler(g_dev, &sci, NULL, &g_post_sampler);
 
-    VkDescriptorSetLayoutBinding bnds[3] = {};
-    for (uint32_t i = 0; i < 3; i++) {
+    VkDescriptorSetLayoutBinding bnds[4] = {};
+    for (uint32_t i = 0; i < 4; i++) {
         bnds[i].binding = i;
         bnds[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bnds[i].descriptorCount = 1;
@@ -896,7 +949,7 @@ static void init_post_pipelines_once(void) {
     dci.pBindings = bnds;
     dci.bindingCount = 1; vkCreateDescriptorSetLayout(g_dev, &dci, NULL, &g_post_dsl_1);
     dci.bindingCount = 2; vkCreateDescriptorSetLayout(g_dev, &dci, NULL, &g_post_dsl_2);
-    dci.bindingCount = 3; vkCreateDescriptorSetLayout(g_dev, &dci, NULL, &g_post_dsl_3);
+    dci.bindingCount = 4; vkCreateDescriptorSetLayout(g_dev, &dci, NULL, &g_post_dsl_3);
 
     VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkPostPushConstants) };
     VkPipelineLayoutCreateInfo pci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -948,6 +1001,12 @@ static void update_post_descriptors(void) {
     write_post_ds(g_ds_composite,   0, g_scene_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     write_post_ds(g_ds_composite,   1, g_ssao_blur.view,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     write_post_ds(g_ds_composite,   2, g_bloom_a.view,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkImageView rt_view = vk_rt_get_output_view();
+    write_post_ds(g_ds_composite,   3, rt_view ? rt_view : g_scene_color.view,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (vk_rt_is_ready()) {
+        vk_rt_set_scene_view(g_scene_color.view, g_post_sampler);
+    }
 }
 
 static void destroy_swapchain_objects(void) {
@@ -1342,6 +1401,9 @@ static bool create_swapchain_objects(bool vsync) {
         if (vkCreateFramebuffer(g_dev, &hfbi, NULL, &g_fbs_hud[i]) != VK_SUCCESS) return false;
     }
 
+    if (vk_rt_is_ready()) {
+        vk_rt_resize(g_swap_ext.width, g_swap_ext.height);
+    }
     update_post_descriptors();
     return true;
 }
@@ -1366,12 +1428,22 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     const char **exts = (const char **)malloc(sizeof(const char *) * ext_cnt);
     SDL_Vulkan_GetInstanceExtensions(g_vk_win, &ext_cnt, exts);
 
+    uint32_t inst_ver = VK_API_VERSION_1_1;
+    PFN_vkEnumerateInstanceVersion pfn_eiv = (PFN_vkEnumerateInstanceVersion)
+        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+    if (pfn_eiv) {
+        uint32_t v = 0;
+        if (pfn_eiv(&v) == VK_SUCCESS && v >= VK_API_VERSION_1_2) {
+            inst_ver = VK_API_VERSION_1_2;
+        }
+    }
+
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app.pApplicationName = "Dungeon Keeper II (dk2-recomp)";
     app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
     app.pEngineName = "dk2-recomp-vk";
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = inst_ver;
 
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app;
@@ -1470,13 +1542,40 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
-    const char *dev_exts[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    g_rt_supported = (inst_ver >= VK_API_VERSION_1_2) && vk_rt_check_device_support(g_phys);
+
+    const char *dev_exts[4] = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+    };
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_feats = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
+    };
+    rq_feats.rayQuery = VK_TRUE;
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feats = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
+    };
+    as_feats.accelerationStructure = VK_TRUE;
+    as_feats.pNext = &rq_feats;
+
+    VkPhysicalDeviceVulkan12Features v12_feats = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+    };
+    v12_feats.bufferDeviceAddress = VK_TRUE;
+    v12_feats.pNext = &as_feats;
+
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1;
+    dci.enabledExtensionCount = g_rt_supported ? 4u : 1u;
     dci.ppEnabledExtensionNames = dev_exts;
     dci.pEnabledFeatures = &enabled_feats;
+    if (g_rt_supported) {
+        dci.pNext = &v12_feats;
+    }
     if (vkCreateDevice(g_phys, &dci, NULL, &g_dev) != VK_SUCCESS) {
         fprintf(stderr, "[vk] vkCreateDevice failed\n");
         return false;
@@ -1554,6 +1653,14 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
         sci.maxAnisotropy = g_max_aniso;
         sci.maxLod = 16.0f;
         vkCreateSampler(g_dev, &sci, NULL, &g_samplers[i]);
+    }
+
+    if (g_rt_supported) {
+        VkRtInitInfo rti = { g_phys, g_dev, g_qfam, g_queue, g_cmd_pool };
+        if (!vk_rt_init(&rti, g_cur_fb_w, g_cur_fb_h)) {
+            fprintf(stderr, "[vk] Hardware RT init failed; continuing without RT\n");
+            g_rt_supported = false;
+        }
     }
 
     if (!create_swapchain_objects(true)) {
@@ -1654,6 +1761,7 @@ void vk_renderer_get_imgui_info(VkImGuiInitInfo *out) {
 void vk_renderer_shutdown(void) {
     if (!g_vk_ready) return;
     vkDeviceWaitIdle(g_dev);
+    vk_rt_shutdown();
 
     for (uint32_t i = 0; i < g_next_tex_id; i++) destroy_tex_slot(&g_textures[i]);
     destroy_tex_slot(&g_hud_tex);
@@ -1776,6 +1884,17 @@ void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h) {
     set_aspect_viewport(fr->cmd, g_cur_fb_w, g_cur_fb_h);
     VkDeviceSize zero_off = 0;
     vkCmdBindVertexBuffers(fr->cmd, 0, 1, &fr->vb, &zero_off);
+
+    if (vk_rt_is_ready()) {
+        int vp_x = 0, vp_y = 0, vp_w = (int)g_swap_ext.width, vp_h = (int)g_swap_ext.height;
+        win32_compute_aspect_viewport((int)g_swap_ext.width, (int)g_swap_ext.height,
+                                      g_cur_fb_w, g_cur_fb_h, &vp_x, &vp_y, &vp_w, &vp_h);
+        float inv_sw = (g_swap_ext.width  > 0u) ? (1.0f / (float)g_swap_ext.width)  : 1.0f;
+        float inv_sh = (g_swap_ext.height > 0u) ? (1.0f / (float)g_swap_ext.height) : 1.0f;
+        vk_rt_begin_frame(g_frame_idx, &g_cur_cam, g_cur_fb_w, g_cur_fb_h,
+                          (float)vp_x * inv_sw, (float)vp_y * inv_sh,
+                          (float)vp_w * inv_sw, (float)vp_h * inv_sh);
+    }
 
     g_bound_pipe   = VK_NULL_HANDLE;
     g_bound_set    = VK_NULL_HANDLE;
@@ -1903,6 +2022,20 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                        0, sizeof(pc), &pc);
 
     vkCmdDraw(fr->cmd, out_cnt, 1, first_vert, 0);
+
+    /* Feed opaque 3D geometry, water surfaces, and additive light emitters into the RT scene */
+    if (vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled && topo_idx == 0u && out_cnt >= 3u) {
+        const VkDk2Vertex *tri_ptr = (const VkDk2Vertex *)(fr->vb_mapped +
+                                     (size_t)first_vert * sizeof(VkDk2Vertex));
+        bool is_opaque_3d = st->z_enable && st->z_write && !st->alpha_blend;
+        if (is_opaque_3d || is_water_cand) {
+            bool is_emissive = (tid > 0u) ? g_textures[tid].is_emissive : false;
+            vk_rt_push_triangles(g_frame_idx, tri_ptr, out_cnt,
+                                 g_textures[tid].avg_rgb, is_water_cand, is_emissive);
+        } else if (is_additive && st->z_enable) {
+            vk_rt_push_emitter(g_frame_idx, tri_ptr, out_cnt, g_textures[tid].avg_rgb);
+        }
+    }
 }
 
 static void ensure_hud_staging(VkFrameData *fr, size_t need_bytes) {
@@ -1946,6 +2079,26 @@ static void run_fullscreen_post_pass(VkCommandBuffer cmd, VkRenderPass rp, VkFra
 }
 
 static void run_post_passes_and_begin_hud(VkCommandBuffer cmd) {
+    bool do_rt = g_has_3d_draws && vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled &&
+                 (g_recomp_cfg.vk_rt_full_pt ||
+                  g_recomp_cfg.vk_rt_ao_strength > 0.001f ||
+                  g_recomp_cfg.vk_rt_direct_strength > 0.001f ||
+                  g_recomp_cfg.vk_rt_gi_strength > 0.001f ||
+                  g_recomp_cfg.vk_rt_refl_strength > 0.001f);
+    if (do_rt) {
+        VkRtTraceParams rtp = {};
+        rtp.ao_strength     = g_recomp_cfg.vk_rt_ao_strength;
+        rtp.direct_strength = g_recomp_cfg.vk_rt_direct_strength;
+        rtp.gi_strength     = g_recomp_cfg.vk_rt_gi_strength;
+        rtp.refl_strength   = g_recomp_cfg.vk_rt_refl_strength;
+        rtp.spp             = g_recomp_cfg.vk_rt_spp;
+        rtp.max_bounces     = g_recomp_cfg.vk_rt_bounces;
+        rtp.full_pt         = g_recomp_cfg.vk_rt_full_pt;
+        rtp.temporal        = g_recomp_cfg.vk_rt_temporal;
+        rtp.time_sec        = (float)(SDL_GetTicks() % 600000u) * 0.001f;
+        do_rt = vk_rt_build_and_trace(cmd, g_frame_idx, &rtp);
+    }
+
     bool do_ssao  = g_has_3d_draws && g_recomp_cfg.vk_ssao_enabled  && (g_recomp_cfg.vk_ssao_strength > 0.001f);
     bool do_bloom = g_has_3d_draws && g_recomp_cfg.vk_bloom_enabled && (g_recomp_cfg.vk_bloom_strength > 0.001f);
 
@@ -2027,6 +2180,12 @@ static void run_post_passes_and_begin_hud(VkCommandBuffer cmd) {
     VkPostPushConstants cpc = {};
     cpc.params0[0] = do_ssao  ? g_recomp_cfg.vk_ssao_strength  : 0.0f;
     cpc.params0[1] = do_bloom ? g_recomp_cfg.vk_bloom_strength : 0.0f;
+    cpc.params0[2] = do_rt    ? g_recomp_cfg.vk_rt_ao_strength : 0.0f;
+    cpc.params0[3] = !do_rt ? 0.0f
+                     : (g_recomp_cfg.vk_rt_full_pt ? 2.0f
+                        : ((g_recomp_cfg.vk_rt_direct_strength > 0.001f ||
+                            g_recomp_cfg.vk_rt_gi_strength > 0.001f ||
+                            g_recomp_cfg.vk_rt_refl_strength > 0.001f) ? 1.0f : 0.0f));
     vkCmdPushConstants(cmd, g_post_pl_3, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cpc), &cpc);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }

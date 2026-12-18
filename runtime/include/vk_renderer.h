@@ -9,6 +9,14 @@
 extern "C" {
 #endif
 
+typedef struct VkDk2Camera {
+    float pos[3];        /* World-space camera position (0x00760ab8) */
+    float rot[9];        /* 3x3 column-major camera rotation matrix R (0x00760ac4) */
+    float proj_scale;    /* Focal length / projection scale (0x00760ae8) */
+    float cx, cy;        /* Viewport center in DK2 fb pixels (0x00760afc, 0x00760b00) */
+    bool  valid;
+} VkDk2Camera;
+
 typedef struct VkDk2Vertex {
     float x, y, z, rhw;
     float r, g, b, a;
@@ -82,10 +90,16 @@ void vk_renderer_upload_normal_map(uint32_t tex_id, uint32_t w, uint32_t h,
                                    const uint32_t *rgba, bool gen_mipmaps);
 
 /* Per-frame rendering */
+void vk_renderer_set_camera(const VkDk2Camera *cam);
 void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h);
 void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *verts, uint32_t vcnt);
 void vk_renderer_composite_hud(uint32_t fb_w, uint32_t fb_h, const uint32_t *rgba,
                                const VkHudBand *bands, uint32_t band_count, bool overlay);
+
+/* Hardware Ray Tracing status (VK_KHR_acceleration_structure + VK_KHR_ray_query) */
+bool     vk_renderer_rt_is_supported(void);
+uint32_t vk_renderer_rt_get_tri_count(void);
+uint32_t vk_renderer_rt_get_light_count(void);
 
 /* Present the frame, optionally invoking an ImGui render callback inside the active render pass
  * and optionally saving a PPM screenshot. */

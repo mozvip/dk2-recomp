@@ -1,0 +1,57 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly  image2D u_rt_raw;
+layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D u_rt_gbuf;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_rt_out;
+
+layout(push_constant) uniform RtDenoisePC {
+    uvec4 dims; // x=rt_w, y=rt_h, z=step_size, w=0
+} pc;
+
+const float kKernel[3] = float[3](1.0, 0.6667, 0.25);
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz  = ivec2(pc.dims.xy);
+    if (pix.x >= sz.x || pix.y >= sz.y) return;
+
+    vec4 c0 = imageLoad(u_rt_raw,  pix);
+    vec4 g0 = imageLoad(u_rt_gbuf, pix);
+
+    // Miss pixels (hit_t == 0) pass straight through
+    if (g0.w <= 0.0001) {
+        imageStore(u_rt_out, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  n0 = g0.xyz;
+    float d0 = g0.w;
+    float inv_d_sigma = 1.0 / max(d0 * 0.08, 0.04);
+    int   step_px = int(max(pc.dims.z, 1u));
+
+    vec4  sum  = c0;
+    float wsum = 1.0;
+
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(pix + ivec2(dx, dy) * step_px, ivec2(0), sz - ivec2(1));
+            vec4 gq = imageLoad(u_rt_gbuf, q);
+            if (gq.w <= 0.0001) continue;
+
+            float w_sp = kKernel[abs(dx)] * kKernel[abs(dy)];
+            float ndot = max(dot(n0, gq.xyz), 0.0);
+            float w_n  = pow(ndot, 16.0);
+            float dd   = abs(d0 - gq.w) * inv_d_sigma;
+            float w_d  = exp(-dd * dd);
+
+            float w = w_sp * w_n * w_d;
+            sum  += imageLoad(u_rt_raw, q) * w;
+            wsum += w;
+        }
+    }
+
+    imageStore(u_rt_out, pix, sum / max(wsum, 1e-5));
+}
