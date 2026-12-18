@@ -9,6 +9,27 @@
 #include <time.h>
 #include <unistd.h>
 
+static void dk2_localtime(const time_t *t, struct tm *out) {
+#ifdef _WIN32
+    localtime_s(out, t);
+#else
+    localtime_r(t, out);
+#endif
+}
+
+static int64_t dk2_utc_offset_sec(const time_t *t) {
+#ifdef _WIN32
+    struct tm lt, gt;
+    localtime_s(&lt, t);
+    gmtime_s(&gt, t);
+    return (int64_t)difftime(mktime(&lt), mktime(&gt));
+#else
+    struct tm lt;
+    localtime_r(t, &lt);
+    return (int64_t)lt.tm_gmtoff;
+#endif
+}
+
 #define IAT_TRAMPOLINE_BASE 0xFF000000u
 #define FILE_HANDLE_BASE    0x00001000u
 #define MAP_HANDLE_BASE     0x00002000u
@@ -1226,7 +1247,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         } else {
             time_t now = time(NULL);
             struct tm lt;
-            localtime_r(&now, &lt);
+            dk2_localtime(&now, &lt);
             yr = (uint16_t)(lt.tm_year + 1900);
             mo = (uint16_t)(lt.tm_mon + 1);
             dy = (uint16_t)lt.tm_mday;
@@ -1261,7 +1282,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         } else {
             time_t now = time(NULL);
             struct tm lt;
-            localtime_r(&now, &lt);
+            dk2_localtime(&now, &lt);
             hr = (uint16_t)lt.tm_hour;
             mn = (uint16_t)lt.tm_min;
             sc = (uint16_t)lt.tm_sec;
@@ -1289,9 +1310,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         if (src && dst && (uint64_t)src + 8 <= c->mem_size && (uint64_t)dst + 8 <= c->mem_size) {
             uint64_t ft = (uint64_t)mem_r32(c, src) | ((uint64_t)mem_r32(c, src + 4) << 32);
             time_t now = time(NULL);
-            struct tm lt;
-            localtime_r(&now, &lt);
-            int64_t off_100ns = (int64_t)lt.tm_gmtoff * 10000000LL;
+            int64_t off_100ns = dk2_utc_offset_sec(&now) * 10000000LL;
             uint64_t lft = (uint64_t)((int64_t)ft + off_100ns);
             mem_w32(c, dst + 0, (uint32_t)(lft & 0xFFFFFFFFu));
             mem_w32(c, dst + 4, (uint32_t)(lft >> 32));

@@ -9,6 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define DK2_MKDIR(p) _mkdir(p)
+#else
+#define DK2_MKDIR(p) mkdir((p), 0755)
+#endif
 
 typedef struct TexEntry {
     bool      used;
@@ -80,13 +86,14 @@ static bool mkdir_p(const char *dir) {
     if (len == 0 || len >= sizeof(tmp)) return false;
     memcpy(tmp, dir, len + 1);
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
             *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
+            DK2_MKDIR(tmp);
+            *p = saved;
         }
     }
-    if (mkdir(tmp, 0755) == 0 || errno == EEXIST) return true;
+    if (DK2_MKDIR(tmp) == 0 || errno == EEXIST) return true;
     struct stat st;
     return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode));
 }

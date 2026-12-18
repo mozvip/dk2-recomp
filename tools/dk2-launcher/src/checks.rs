@@ -21,6 +21,14 @@ pub struct ProjectStatus {
     pub deps: Vec<DepStatus>,
 }
 
+pub fn recomp_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "dk2_recomp.exe"
+    } else {
+        "dk2_recomp"
+    }
+}
+
 impl ProjectStatus {
     pub fn refresh(repo_dir: &str, game_dir: &str) -> Self {
         let repo = Path::new(repo_dir);
@@ -34,7 +42,7 @@ impl ProjectStatus {
         };
         let data_ok = !game_dir.is_empty() && find_data_dir(game);
         let lifted_ok = repo_ok && repo.join("generated").join("recomp_tables.c").is_file();
-        let binary_ok = repo_ok && repo.join("build").join("dk2_recomp").is_file();
+        let binary_ok = repo_ok && repo.join("build").join(recomp_binary_name()).is_file();
 
         let has_clang = check_cmd("clang", &["--version"]).is_some();
         let has_gcc = check_cmd("gcc", &["--version"]).is_some();
@@ -56,8 +64,27 @@ impl ProjectStatus {
         });
         deps.push(tool_dep("glslc", "glslc", &["--version"]));
         deps.push(pkg_dep("SDL2", "sdl2"));
-        deps.push(pkg_dep("Vulkan", "vulkan"));
-        deps.push(pkg_dep("OpenGL", "gl"));
+        if cfg!(target_os = "windows") {
+            let vk_ok = check_cmd("pkg-config", &["--modversion", "vulkan"]).is_some()
+                || std::env::var("VULKAN_SDK").is_ok();
+            deps.push(DepStatus {
+                name: "Vulkan",
+                ok: vk_ok,
+                detail: if vk_ok {
+                    "Vulkan headers/loader found".into()
+                } else {
+                    "install mingw-w64-clang-x86_64-vulkan-devel or Vulkan SDK".into()
+                },
+            });
+            deps.push(DepStatus {
+                name: "OpenGL",
+                ok: true,
+                detail: "built-in (opengl32)".into(),
+            });
+        } else {
+            deps.push(pkg_dep("Vulkan", "vulkan"));
+            deps.push(pkg_dep("OpenGL", "gl"));
+        }
         deps.push(pkg_dep("FFmpeg (libavcodec)", "libavcodec"));
         deps.push(pkg_dep("libpng", "libpng"));
 

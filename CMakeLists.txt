@@ -9,9 +9,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(DK2_DISABLE_BORDER_SCROLL "Disable mouse scrolling at screen borders" ON)
 
 find_package(PkgConfig REQUIRED)
+find_package(OpenGL REQUIRED)
+find_package(Vulkan REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
-pkg_check_modules(OPENGL REQUIRED gl)
-pkg_check_modules(VULKAN REQUIRED vulkan)
 pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale libswresample)
 pkg_check_modules(PNG REQUIRED libpng)
 find_program(GLSLC_EXECUTABLE glslc REQUIRED)
@@ -103,8 +103,8 @@ target_include_directories(imgui PUBLIC
     third_party/imgui
     third_party/imgui/backends
     ${SDL2_INCLUDE_DIRS}
-    ${OPENGL_INCLUDE_DIRS}
-    ${VULKAN_INCLUDE_DIRS}
+    ${OPENGL_INCLUDE_DIR}
+    ${Vulkan_INCLUDE_DIRS}
 )
 
 file(GLOB GENERATED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generated/*.c")
@@ -144,8 +144,8 @@ target_include_directories(dk2_recomp PRIVATE
     generated
     "${CMAKE_BINARY_DIR}/generated_shaders"
     ${SDL2_INCLUDE_DIRS}
-    ${OPENGL_INCLUDE_DIRS}
-    ${VULKAN_INCLUDE_DIRS}
+    ${OPENGL_INCLUDE_DIR}
+    ${Vulkan_INCLUDE_DIRS}
     ${FFMPEG_INCLUDE_DIRS}
     ${PNG_INCLUDE_DIRS}
 )
@@ -153,14 +153,19 @@ target_include_directories(dk2_recomp PRIVATE
 target_link_libraries(dk2_recomp PRIVATE
     imgui
     ${SDL2_LIBRARIES}
-    ${OPENGL_LIBRARIES}
-    ${VULKAN_LIBRARIES}
+    OpenGL::GL
+    Vulkan::Vulkan
     ${FFMPEG_LIBRARIES}
     ${PNG_LIBRARIES}
     m
     pthread
-    dl
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(dk2_recomp PRIVATE dl)
+endif()
+if(WIN32)
+    target_compile_definitions(dk2_recomp PRIVATE SDL_MAIN_HANDLED)
+endif()
 
 # Lifted code intentionally has unused labels / local temps / sign conversions.
 target_compile_options(dk2_recomp PRIVATE
@@ -179,7 +184,11 @@ target_compile_options(dk2_recomp PRIVATE
 if(CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID)
     if(CMAKE_C_COMPILER_ID MATCHES "Clang")
         target_compile_options(dk2_recomp PRIVATE -flto=thin)
-        target_link_options(dk2_recomp PRIVATE -flto=thin -fuse-ld=lld)
+        if(APPLE)
+            target_link_options(dk2_recomp PRIVATE -flto=thin)
+        else()
+            target_link_options(dk2_recomp PRIVATE -flto=thin -fuse-ld=lld)
+        endif()
     else()
         target_compile_options(dk2_recomp PRIVATE -flto=auto)
         target_link_options(dk2_recomp PRIVATE -flto=auto)

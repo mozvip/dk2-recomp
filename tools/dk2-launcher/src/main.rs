@@ -2,7 +2,7 @@ mod checks;
 mod config;
 mod runner;
 
-use checks::ProjectStatus;
+use checks::{recomp_binary_name, ProjectStatus};
 use config::{detect_game_dir, LauncherConfig, Renderer};
 use eframe::egui;
 use runner::{RunnerMsg, StepCmd, TaskRunner};
@@ -161,7 +161,7 @@ impl Dk2LauncherApp {
     fn launch_game(&mut self) {
         self.cfg.save();
         let repo = PathBuf::from(&self.cfg.repo_dir);
-        let bin = repo.join("build").join("dk2_recomp");
+        let bin = repo.join("build").join(recomp_binary_name());
         if !bin.is_file() {
             self.last_banner = Some((
                 false,

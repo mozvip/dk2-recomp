@@ -144,9 +144,52 @@ jobs:
             glslangValidator -V --target-env vulkan1.2 runtime/shaders/rt_denoise.comp -o /tmp/spv/rt_denoise.comp.spv
           fi
 
+  verify-runtime-windows:
+    name: Verify Runtime Build (Windows MSYS2 CLANG64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 CLANG64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-SDL2
+            mingw-w64-clang-x86_64-vulkan-devel
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-libpng
+
+      - name: Compile dk2_recomp.exe runtime (with CI stub)
+        run: |
+          mkdir -p generated
+          cat > generated/recomp_stub.c << 'EOF'
+          #include "recomp_dispatch.h"
+          const RecompFnEntry  g_recomp_fn_table[]  = { { 0, NULL } };
+          const uint32_t       g_recomp_fn_count    = 0;
+          const RecompIatEntry g_recomp_iat_table[] = { { 0, "", "", 0 } };
+          const uint32_t       g_recomp_iat_count   = 0;
+          const uint32_t       g_recomp_entry_va    = 0;
+          const uint32_t       g_recomp_image_base  = 0x00400000u;
+          EOF
+          cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build -j$(nproc)
+          test -f build/dk2_recomp.exe
+
   release:
     name: Publish GitHub Release
-    needs: [ build-tools, verify-shaders ]
+    needs: [ build-tools, verify-shaders, verify-runtime-windows ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
