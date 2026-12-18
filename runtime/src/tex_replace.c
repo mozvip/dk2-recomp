@@ -438,7 +438,7 @@ bool tex_replace_process_ex(uint32_t w, uint32_t h, const uint32_t *rgba,
     if (!g_initialized) tex_replace_init();
 
     bool do_dump    = g_recomp_cfg.dump_textures;
-    bool do_replace = g_recomp_cfg.replace_textures && (g_table_count > 0);
+    bool do_replace = g_recomp_cfg.enhancements_enabled && g_recomp_cfg.replace_textures && (g_table_count > 0);
     if (!do_dump && !do_replace) return false;
 
     uint64_t hash = tex_hash_rgba(w, h, rgba);

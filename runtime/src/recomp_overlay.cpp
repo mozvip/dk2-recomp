@@ -30,6 +30,7 @@ RecompConfig g_recomp_cfg = {
     /* key_pan_speed         */ 0.45f,
     /* mute_audio            */ false,
     /* master_volume         */ 1.0f,
+    /* enhancements_enabled  */ true,
     /* replace_textures      */ true,
     /* dump_textures         */ false,
     /* vk_ssao_enabled       */ true,
@@ -135,6 +136,7 @@ static void reset_defaults(void) {
     g_recomp_cfg.key_pan_speed         = 0.45f;
     g_recomp_cfg.mute_audio            = false;
     g_recomp_cfg.master_volume         = 1.0f;
+    g_recomp_cfg.enhancements_enabled  = true;
     g_recomp_cfg.replace_textures      = true;
     g_recomp_cfg.dump_textures         = false;
     g_recomp_cfg.vk_ssao_enabled       = true;
@@ -175,6 +177,9 @@ extern "C" void recomp_config_init(void) {
     if ((v = std::getenv("DK2_KEY_PAN_SPEED")) && *v) {
         float f = std::strtof(v, nullptr);
         if (f >= 0.05f && f <= 3.0f) g_recomp_cfg.key_pan_speed = f;
+    }
+    if ((v = std::getenv("DK2_ENHANCEMENTS")) && *v) {
+        g_recomp_cfg.enhancements_enabled = (std::atoi(v) != 0);
     }
     if ((v = std::getenv("DK2_DUMP_TEXTURES")) && *v) {
         g_recomp_cfg.dump_textures = (std::atoi(v) != 0);
@@ -562,7 +567,9 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                 if (ImGui::CollapsingHeader("Texture Replacements")) {
                     TexReplaceStats tstats;
                     tex_replace_get_stats(&tstats);
+                    ImGui::BeginDisabled(!g_recomp_cfg.enhancements_enabled);
                     ImGui::Checkbox("Enable Texture Replacements", &g_recomp_cfg.replace_textures);
+                    ImGui::EndDisabled();
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("Loads <16-hex-hash>*.png from %s/replace/ (supports HD resolutions).",
                                           tex_replace_get_dir());
@@ -583,9 +590,15 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                 }
 
                 if (ImGui::CollapsingHeader("Vulkan Post-Processing & PBR", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    ImGui::Checkbox("Enable All Graphical Enhancements (F9)", &g_recomp_cfg.enhancements_enabled);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Master switch to instantly toggle all graphical enhancements\n(PBR, Water, SSAO, Bloom, Ray/Path Tracing, HD textures) for A/B comparison.\nYour individual settings below are preserved.");
+                    }
+                    ImGui::Separator();
                     if (!vk_renderer_is_enabled()) {
-                        ImGui::TextDisabled("Launch with --vulkan to enable SSAO, Bloom & Normal Mapping.");
+                        ImGui::TextDisabled("Launch with --vulkan to enable SSAO, Bloom, PBR & Ray Tracing.");
                     } else {
+                        ImGui::BeginDisabled(!g_recomp_cfg.enhancements_enabled);
                         ImGui::Checkbox("Normal & Roughness Mapping (PBR)", &g_recomp_cfg.vk_pbr_enabled);
                         if (g_recomp_cfg.vk_pbr_enabled) {
                             ImGui::Indent(16.0f);
@@ -653,6 +666,7 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                         } else {
                             ImGui::TextDisabled("Hardware Ray Tracing: unavailable on this GPU/driver.");
                         }
+                        ImGui::EndDisabled();
                     }
                 }
 

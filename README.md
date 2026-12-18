@@ -6,12 +6,22 @@ Static x86-32-to-C11 recompiler and native Linux SDL2 / OpenGL / Vulkan runtime 
 
 ---
 
+## Visual Comparison (`F9` Live Toggle)
+
+| Classic (`F9` Off) | Enhanced (PBR + Water + SSAO + Bloom + Path Tracing) |
+|---|---|
+| ![Classic Dungeon Keeper 2](docs/images/comparison_classic.jpg) | ![Enhanced Dungeon Keeper 2](docs/images/comparison_enhanced.jpg) |
+
+---
+
 ## Features & Modern Enhancements
 
 ### Vulkan & OpenGL Backends
 - **Native Vulkan Renderer** (`--vulkan` or `DK2_RENDERER=vulkan`):
-  - Full Vulkan 1.1+ graphics pipeline with GLSL 450 shaders (`runtime/shaders/dk2.vert`, `runtime/shaders/dk2.frag`) compiled to SPIR-V via `glslc`.
-  - **Two-pass + Post-Processing architecture**: Pass 1 renders the 3D dungeon to an offscreen `R16G16B16A16_SFLOAT` HDR target with hardware **4× MSAA** (`g_rp_3d`), followed by optional **half-res SSAO** (16-tap Vogel-disk + depth-aware bilateral blur) and **quarter-res HDR Bloom** (soft-knee bright-pass + dual-radius Gaussian blur for torches, lava, and spells). Pass 2 composites the 3D scene, 2D HUD, movies, and Dear ImGui overlay at native 1× resolution (`g_rp_hud`) so UI text and cursors stay razor-sharp.
+  - Full Vulkan 1.2 graphics & compute pipeline with GLSL 450/460 shaders compiled to SPIR-V via `glslc`.
+  - **Two-pass + Post-Processing architecture**: Pass 1 renders the 3D dungeon to an offscreen `R16G16B16A16_SFLOAT` HDR target with hardware **4× MSAA** (`g_rp_3d`), companion **PBR Normal & Roughness Mapping**, **Procedural Animated Water**, **half-res SSAO**, and **quarter-res HDR Bloom**. Pass 2 composites the 3D scene, untouched 2D HUD/minimap/tooltips, movies, and Dear ImGui overlay at native 1× resolution (`g_rp_hud`).
+  - **Hardware Ray Tracing & Multi-Bounce Path Tracing** (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`): Builds a per-frame world-space BLAS/TLAS from DK2's 3D geometry, extracts dynamic area lights from torches, fireballs, spells, and lava, and traces **RTAO**, **multi-bounce colored GI**, **soft shadows (NEE)**, and **glossy/water reflections** with **Temporal SVGF** + edge-aware À-Trous denoising (supports both Hybrid RT and **Full Path Tracing** mode via `DK2_PT=1` or `F10`, with automatic fallback on non-RT GPUs).
+  - **Instant A/B Comparison (`F9`)**: Press `F9` at any time (or set `DK2_ENHANCEMENTS=0`) to toggle all graphical enhancements ON/OFF while preserving your individual settings.
   - **16× Anisotropic Filtering** on all texture samplers (automatically capped to GPU limits) + hardware GPU mipmap generation (`vkCmdBlitImage`).
   - Persistently mapped per-frame vertex buffers and cached graphics pipelines keyed by D3D blend/depth/topology state.
 - **OpenGL Backend** (default, or `--opengl`):
@@ -106,6 +116,9 @@ cmake --build build -j$(nproc)
 | `DK2_FULLSCREEN=1` | Windowed | Start in borderless fullscreen (`F11` toggles live) |
 | `DK2_MSAA=1\|2\|4\|8` | `4` | MSAA sample count for 3D rendering |
 | `DK2_ANISO=1..16` | `16` | Maximum anisotropic filtering level |
+| `DK2_ENHANCEMENTS=0\|1` | `1` | Master toggle for all graphical enhancements (`F9` toggles live) |
+| `DK2_RT=0\|1` | `1` | Enable/disable Vulkan hardware ray tracing (BVH + Ray Query) |
+| `DK2_PT=0\|1` | `0` | Enable Full Path Tracing mode (multi-bounce + soft shadows + SVGF) |
 | `DK2_SSAO=0\|1` | `1` | Enable/disable Vulkan SSAO (live-tunable in `F10`) |
 | `DK2_BLOOM=0\|1` | `1` | Enable/disable Vulkan HDR Bloom (live-tunable in `F10`) |
 | `DK2_FPS_LIMIT=<n>` | `60` | Target FPS cap (`0` to disable) |

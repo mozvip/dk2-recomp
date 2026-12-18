@@ -1042,6 +1042,11 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
 
         if (v0->rhw <= 1e-5f || v1->rhw <= 1e-5f || v2->rhw <= 1e-5f) continue;
         if (v0->rhw > 1e5f   || v1->rhw > 1e5f   || v2->rhw > 1e5f)   continue;
+        /* Skip 2D screen-space UI/tooltip quads (flat z near 0 or constant rhw == 1.0) */
+        if (v0->z <= 0.001f && v1->z <= 0.001f && v2->z <= 0.001f) continue;
+        if (fabsf(v0->rhw - 1.0f) < 1e-4f &&
+            fabsf(v1->rhw - 1.0f) < 1e-4f &&
+            fabsf(v2->rhw - 1.0f) < 1e-4f) continue;
 
         float p[3][3];
         const VkDk2Vertex *vv[3] = { v0, v1, v2 };

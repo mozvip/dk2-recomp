@@ -28,6 +28,9 @@ typedef struct RecompConfig {
     bool  mute_audio;            /* Mute all audio output */
     float master_volume;         /* 0.0..1.0 master volume multiplier */
 
+    /* Global Graphical Enhancements Master Switch */
+    bool  enhancements_enabled;  /* Master toggle for PBR, Water, SSAO, Bloom, RT/PT & HD textures */
+
     /* Texture Replacements */
     bool  replace_textures;      /* Replace 3D textures from <tex_dir>/replace/<hash>*.png */
     bool  dump_textures;         /* Dump unique 3D textures to <tex_dir>/dump/<hash>_WxH.png */

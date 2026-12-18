@@ -289,5 +289,11 @@ void main() {
         col.rgb = mix(pc.fog_color.rgb, col.rgb, f);
     }
 
+    // For non-blended draws in the 3D pass, encode 2D HUD mask in destination alpha
+    // (1.0 = 2D HUD/UI untouched by PT/SSAO/Bloom, 0.0 = 3D scene)
+    if (pc.state_bits.w == 0u) {
+        col.a = (pc.state_bits.z != 0u) ? 1.0 : 0.0;
+    }
+
     out_color = col;
 }

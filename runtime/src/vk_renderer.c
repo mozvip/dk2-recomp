@@ -678,8 +678,10 @@ static VkBlendFactor d3d_blend_to_vk(uint32_t b) {
 
 static VkPipeline get_or_create_pipeline(VkRenderPass rp, uint32_t topo_idx,
                                          bool z_en, bool z_wr, uint32_t z_fn,
-                                         bool blend, uint32_t src_b, uint32_t dst_b) {
-    uint64_t key = ((uint64_t)(rp == g_rp_hud ? 1u : 0u) << 32) |
+                                         bool blend, uint32_t src_b, uint32_t dst_b,
+                                         bool is_2d_hud) {
+    uint64_t key = ((uint64_t)(is_2d_hud ? 1u : 0u) << 33) |
+                   ((uint64_t)(rp == g_rp_hud ? 1u : 0u) << 32) |
                    ((uint64_t)(topo_idx & 3u) << 28) |
                    ((uint64_t)(z_en ? 1u : 0u) << 24) |
                    ((uint64_t)(z_wr ? 1u : 0u) << 23) |
@@ -749,8 +751,14 @@ static VkPipeline get_or_create_pipeline(VkRenderPass rp, uint32_t topo_idx,
     cba.srcColorBlendFactor = d3d_blend_to_vk(src_b);
     cba.dstColorBlendFactor = d3d_blend_to_vk(dst_b);
     cba.colorBlendOp = VK_BLEND_OP_ADD;
-    cba.srcAlphaBlendFactor = d3d_blend_to_vk(src_b);
-    cba.dstAlphaBlendFactor = d3d_blend_to_vk(dst_b);
+    if (rp == g_rp_3d && blend) {
+        /* Destination alpha stores HUD mask (1.0 = 2D HUD/UI, 0.0 = 3D scene) */
+        cba.srcAlphaBlendFactor = is_2d_hud ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+        cba.dstAlphaBlendFactor = is_2d_hud ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+    } else {
+        cba.srcAlphaBlendFactor = d3d_blend_to_vk(src_b);
+        cba.dstAlphaBlendFactor = d3d_blend_to_vk(dst_b);
+    }
     cba.alphaBlendOp = VK_BLEND_OP_ADD;
 
     VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
@@ -1870,7 +1878,7 @@ void vk_renderer_begin_frame(uint32_t fb_w, uint32_t fb_h) {
     vkBeginCommandBuffer(fr->cmd, &bi);
 
     VkClearValue clears[2] = {};
-    clears[0].color.float32[3] = 1.0f;
+    clears[0].color.float32[3] = 0.0f; /* alpha = HUD mask (0.0 = 3D scene) */
     clears[1].depthStencil.depth = 1.0f;
 
     VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -1961,9 +1969,19 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     }
     fr->vb_used += byte_sz;
 
+    bool is_2d_hud = (!st->z_enable) || (st->z_func == 8u /* D3DCMP_ALWAYS */);
+    if (!is_2d_hud && out_cnt >= 3u) {
+        const VkDk2Vertex *v0 = (const VkDk2Vertex *)(fr->vb_mapped + (size_t)first_vert * sizeof(VkDk2Vertex));
+        if ((v0[0].z <= 0.001f && v0[1].z <= 0.001f && v0[2].z <= 0.001f) ||
+            (fabsf(v0[0].rhw - 1.0f) < 1e-4f && fabsf(v0[1].rhw - 1.0f) < 1e-4f && fabsf(v0[2].rhw - 1.0f) < 1e-4f)) {
+            is_2d_hud = true;
+        }
+    }
+
     VkPipeline pipe = get_or_create_pipeline(g_rp_3d, topo_idx,
                                              st->z_enable, st->z_write, st->z_func,
-                                             st->alpha_blend, st->src_blend, st->dst_blend);
+                                             st->alpha_blend, st->src_blend, st->dst_blend,
+                                             is_2d_hud);
     if (!pipe) return;
     if (pipe != g_bound_pipe) {
         vkCmdBindPipeline(fr->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -2003,13 +2021,16 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     pc.state_bits[1] = (st->alpha_test ? 1u : 0u) |
                        ((st->alpha_func & 0xFu) << 4) |
                        ((st->alpha_ref  & 0xFFu) << 8);
+    pc.state_bits[2] = is_2d_hud ? 1u : 0u;
+    pc.state_bits[3] = st->alpha_blend ? 1u : 0u;
+    bool enh = g_recomp_cfg.enhancements_enabled;
     bool is_additive = st->alpha_blend && (st->dst_blend == 2u /* D3DBLEND_ONE */);
-    bool is_water_cand = g_recomp_cfg.vk_water_enabled &&
+    bool is_water_cand = enh && !is_2d_hud && g_recomp_cfg.vk_water_enabled &&
                          (g_recomp_cfg.vk_water_strength > 0.001f) &&
                          st->use_tex && st->z_enable && !st->z_write &&
                          st->alpha_blend && st->src_blend == 5u && st->dst_blend == 6u &&
                          vcnt >= 3u;
-    bool use_pbr = g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_cand &&
+    bool use_pbr = enh && !is_2d_hud && g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_cand &&
                    tid > 0u && g_textures[tid].nrm_view != VK_NULL_HANDLE;
     pc.pbr_params[0] = use_pbr ? g_recomp_cfg.vk_pbr_bump : 0.0f;
     pc.pbr_params[1] = use_pbr ? g_recomp_cfg.vk_pbr_spec : 0.0f;
@@ -2024,15 +2045,16 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     vkCmdDraw(fr->cmd, out_cnt, 1, first_vert, 0);
 
     /* Feed opaque 3D geometry, water surfaces, and additive light emitters into the RT scene */
-    if (vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled && topo_idx == 0u && out_cnt >= 3u) {
+    if (enh && vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled && topo_idx == 0u && out_cnt >= 3u) {
         const VkDk2Vertex *tri_ptr = (const VkDk2Vertex *)(fr->vb_mapped +
                                      (size_t)first_vert * sizeof(VkDk2Vertex));
-        bool is_opaque_3d = st->z_enable && st->z_write && !st->alpha_blend;
+        bool is_opaque_3d = st->z_enable && st->z_write && !st->alpha_blend &&
+                            !st->alpha_test && (st->z_func != 8u /* D3DCMP_ALWAYS */);
         if (is_opaque_3d || is_water_cand) {
             bool is_emissive = (tid > 0u) ? g_textures[tid].is_emissive : false;
             vk_rt_push_triangles(g_frame_idx, tri_ptr, out_cnt,
                                  g_textures[tid].avg_rgb, is_water_cand, is_emissive);
-        } else if (is_additive && st->z_enable) {
+        } else if (is_additive && st->z_enable && (st->z_func != 8u)) {
             vk_rt_push_emitter(g_frame_idx, tri_ptr, out_cnt, g_textures[tid].avg_rgb);
         }
     }
@@ -2079,7 +2101,8 @@ static void run_fullscreen_post_pass(VkCommandBuffer cmd, VkRenderPass rp, VkFra
 }
 
 static void run_post_passes_and_begin_hud(VkCommandBuffer cmd) {
-    bool do_rt = g_has_3d_draws && vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled &&
+    bool enh = g_recomp_cfg.enhancements_enabled;
+    bool do_rt = enh && g_has_3d_draws && vk_rt_is_ready() && g_recomp_cfg.vk_rt_enabled &&
                  (g_recomp_cfg.vk_rt_full_pt ||
                   g_recomp_cfg.vk_rt_ao_strength > 0.001f ||
                   g_recomp_cfg.vk_rt_direct_strength > 0.001f ||
@@ -2099,8 +2122,8 @@ static void run_post_passes_and_begin_hud(VkCommandBuffer cmd) {
         do_rt = vk_rt_build_and_trace(cmd, g_frame_idx, &rtp);
     }
 
-    bool do_ssao  = g_has_3d_draws && g_recomp_cfg.vk_ssao_enabled  && (g_recomp_cfg.vk_ssao_strength > 0.001f);
-    bool do_bloom = g_has_3d_draws && g_recomp_cfg.vk_bloom_enabled && (g_recomp_cfg.vk_bloom_strength > 0.001f);
+    bool do_ssao  = enh && g_has_3d_draws && g_recomp_cfg.vk_ssao_enabled  && (g_recomp_cfg.vk_ssao_strength > 0.001f);
+    bool do_bloom = enh && g_has_3d_draws && g_recomp_cfg.vk_bloom_enabled && (g_recomp_cfg.vk_bloom_strength > 0.001f);
 
     if (do_ssao) {
         VkPostPushConstants pc = {};
@@ -2264,7 +2287,8 @@ void vk_renderer_composite_hud(uint32_t fb_w, uint32_t fb_h, const uint32_t *rgb
 
         VkPipeline pipe = get_or_create_pipeline(g_rp_hud, 0,
                                                  false, false, 8,
-                                                 overlay, 5 /* SRC_ALPHA */, 6 /* INV_SRC_ALPHA */);
+                                                 overlay, 5 /* SRC_ALPHA */, 6 /* INV_SRC_ALPHA */,
+                                                 true);
         vkCmdBindPipeline(fr->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         VkDescriptorSet set = get_tex_desc_set(&g_hud_tex, 3 /* CLAMP_U | CLAMP_V */);
         vkCmdBindDescriptorSets(fr->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout,
@@ -2275,6 +2299,8 @@ void vk_renderer_composite_hud(uint32_t fb_w, uint32_t fb_h, const uint32_t *rgb
         pc.inv_fb_and_fog[1] = 2.0f / (float)fb_h;
         /* use_tex=1, color_op=4 (MODULATE), arg1=2 (TEX), arg2=0 (DIFFUSE), alpha_op=4, arg1=2, arg2=0 */
         pc.state_bits[0] = 1u | (4u << 4) | (2u << 8) | (4u << 16) | (2u << 20);
+        pc.state_bits[2] = 1u;
+        pc.state_bits[3] = 1u; /* preserve texture alpha for HUD overlay blending */
         vkCmdPushConstants(fr->cmd, g_pipe_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(pc), &pc);

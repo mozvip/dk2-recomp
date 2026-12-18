@@ -232,6 +232,13 @@ void win32_pump_sdl_events(void) {
 
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_KEYDOWN && !ev.key.repeat &&
+            ev.key.keysym.scancode == SDL_SCANCODE_F9) {
+            g_recomp_cfg.enhancements_enabled = !g_recomp_cfg.enhancements_enabled;
+            printf("[recomp] Graphical enhancements: %s\n",
+                   g_recomp_cfg.enhancements_enabled ? "ON" : "OFF (Classic)");
+            continue;
+        }
+        if (ev.type == SDL_KEYDOWN && !ev.key.repeat &&
             ev.key.keysym.scancode == SDL_SCANCODE_F10) {
             if (g_mmb_rotating || g_rmb_panning || g_rmb_down) {
                 g_mmb_rotating = false;
