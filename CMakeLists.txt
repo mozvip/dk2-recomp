@@ -124,6 +124,7 @@ add_executable(dk2_recomp
     runtime/src/tex_replace.c
     runtime/src/vk_renderer.c
     runtime/src/vk_raytrace.c
+    runtime/src/recomp_controller.c
     runtime/src/recomp_overlay.cpp
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_vert_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_frag_spv.inc"

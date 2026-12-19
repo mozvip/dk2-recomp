@@ -1,4 +1,5 @@
 #include "recomp_overlay.h"
+#include "recomp_controller.h"
 #include "tex_replace.h"
 #include "vk_renderer.h"
 
@@ -28,6 +29,15 @@ RecompConfig g_recomp_cfg = {
     /* wheel_zoom            */ true,
     /* disable_border_scroll */ true,
     /* key_pan_speed         */ 0.45f,
+    /* controller_enabled    */ true,
+    /* controller_swap_sticks*/ false,
+    /* controller_invert_y   */ false,
+    /* controller_rumble     */ true,
+    /* controller_deadzone   */ 0.15f,
+    /* controller_cursor_spd */ 1.0f,
+    /* controller_pan_speed  */ 1.0f,
+    /* controller_rot_speed  */ 1.0f,
+    /* controller_zoom_speed */ 1.0f,
     /* mute_audio            */ false,
     /* master_volume         */ 1.0f,
     /* enhancements_enabled  */ true,
@@ -134,6 +144,15 @@ static void reset_defaults(void) {
     g_recomp_cfg.wheel_zoom            = true;
     g_recomp_cfg.disable_border_scroll = true;
     g_recomp_cfg.key_pan_speed         = 0.45f;
+    g_recomp_cfg.controller_enabled      = true;
+    g_recomp_cfg.controller_swap_sticks  = false;
+    g_recomp_cfg.controller_invert_y     = false;
+    g_recomp_cfg.controller_rumble       = true;
+    g_recomp_cfg.controller_deadzone     = 0.15f;
+    g_recomp_cfg.controller_cursor_speed = 1.0f;
+    g_recomp_cfg.controller_pan_speed    = 1.0f;
+    g_recomp_cfg.controller_rot_speed    = 1.0f;
+    g_recomp_cfg.controller_zoom_speed   = 1.0f;
     g_recomp_cfg.mute_audio            = false;
     g_recomp_cfg.master_volume         = 1.0f;
     g_recomp_cfg.enhancements_enabled  = true;
@@ -177,6 +196,38 @@ extern "C" void recomp_config_init(void) {
     if ((v = std::getenv("DK2_KEY_PAN_SPEED")) && *v) {
         float f = std::strtof(v, nullptr);
         if (f >= 0.05f && f <= 3.0f) g_recomp_cfg.key_pan_speed = f;
+    }
+    if ((v = std::getenv("DK2_CONTROLLER")) && *v) {
+        g_recomp_cfg.controller_enabled = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_SWAP_STICKS")) && *v) {
+        g_recomp_cfg.controller_swap_sticks = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_INVERT_Y")) && *v) {
+        g_recomp_cfg.controller_invert_y = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_RUMBLE")) && *v) {
+        g_recomp_cfg.controller_rumble = (std::atoi(v) != 0);
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_DEADZONE")) && *v) {
+        float f = std::strtof(v, nullptr);
+        if (f >= 0.05f && f <= 0.40f) g_recomp_cfg.controller_deadzone = f;
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_CURSOR_SPEED")) && *v) {
+        float f = std::strtof(v, nullptr);
+        if (f >= 0.25f && f <= 3.0f) g_recomp_cfg.controller_cursor_speed = f;
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_PAN_SPEED")) && *v) {
+        float f = std::strtof(v, nullptr);
+        if (f >= 0.25f && f <= 3.0f) g_recomp_cfg.controller_pan_speed = f;
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_ROT_SPEED")) && *v) {
+        float f = std::strtof(v, nullptr);
+        if (f >= 0.25f && f <= 3.0f) g_recomp_cfg.controller_rot_speed = f;
+    }
+    if ((v = std::getenv("DK2_CONTROLLER_ZOOM_SPEED")) && *v) {
+        float f = std::strtof(v, nullptr);
+        if (f >= 0.25f && f <= 3.0f) g_recomp_cfg.controller_zoom_speed = f;
     }
     if ((v = std::getenv("DK2_ENHANCEMENTS")) && *v) {
         g_recomp_cfg.enhancements_enabled = (std::atoi(v) != 0);
@@ -241,7 +292,7 @@ extern "C" void recomp_overlay_init(void *sdl_window, void *sdl_gl_context) {
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr; /* Keep game directory clean */
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
     apply_dk2_theme();
 
@@ -269,7 +320,7 @@ extern "C" void recomp_overlay_init_vulkan(void *sdl_window) {
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
     apply_dk2_theme();
 
@@ -318,6 +369,7 @@ extern "C" void recomp_overlay_shutdown(void) {
 extern "C" void recomp_overlay_set_open(bool open) {
     if (g_overlay_open == open) return;
     g_overlay_open = open;
+    recomp_controller_on_overlay_toggled(open);
     if (open) {
         SDL_SetRelativeMouseMode(SDL_FALSE);
         SDL_ShowCursor(SDL_ENABLE);
@@ -353,6 +405,9 @@ extern "C" bool recomp_overlay_process_event(const void *sdl_event) {
     case SDL_KEYDOWN:
     case SDL_KEYUP:
     case SDL_TEXTINPUT:
+    case SDL_CONTROLLERAXISMOTION:
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONUP:
         return true;
     default:
         return false;
@@ -549,6 +604,65 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                         ImGui::SetTooltip("Scales WASD/Arrow camera panning (frame-rate independent;\nstill respects the in-game Options -> Scroll Speed slider).");
                     }
                     ImGui::TextDisabled("Default keys: WASD pan, Q/E rotate, Y toggle ally window.");
+                }
+
+                if (ImGui::CollapsingHeader("Controller / Gamepad")) {
+                    RecompControllerStatus cstat;
+                    recomp_controller_get_status(&cstat);
+                    if (cstat.connected) {
+                        ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.45f, 1.0f),
+                                           "Connected (%s): %s", cstat.type_label, cstat.name);
+                        ImGui::TextDisabled("Mode: %s  |  Devices: %d  |  Rumble: %s",
+                                            cstat.possession_mode ? "First-Person Possession" : "RTS / Dungeon",
+                                            cstat.connected_count,
+                                            cstat.has_rumble ? "Supported" : "Unavailable");
+                    } else {
+                        ImGui::TextDisabled("Status: No controller detected (plug in any SDL2 gamepad anytime).");
+                    }
+
+                    ImGui::Checkbox("Enable Controller Support", &g_recomp_cfg.controller_enabled);
+                    ImGui::BeginDisabled(!g_recomp_cfg.controller_enabled);
+                    ImGui::Checkbox("Swap Sticks in RTS Mode (LS=Pan / RS=Cursor)", &g_recomp_cfg.controller_swap_sticks);
+                    ImGui::Checkbox("Invert Y-Axis (Camera Pitch & Possession Look)", &g_recomp_cfg.controller_invert_y);
+                    ImGui::Checkbox("Haptic Rumble Feedback", &g_recomp_cfg.controller_rumble);
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderFloat("Stick Deadzone", &g_recomp_cfg.controller_deadzone, 0.05f, 0.40f, "%.2f");
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderFloat("Cursor Speed", &g_recomp_cfg.controller_cursor_speed, 0.25f, 3.00f, "%.2fx");
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderFloat("Camera Pan Speed", &g_recomp_cfg.controller_pan_speed, 0.25f, 3.00f, "%.2fx");
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderFloat("Rotate / Look Speed", &g_recomp_cfg.controller_rot_speed, 0.25f, 3.00f, "%.2fx");
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::SliderFloat("Zoom Speed", &g_recomp_cfg.controller_zoom_speed, 0.25f, 3.00f, "%.2fx");
+                    ImGui::EndDisabled();
+
+                    if (ImGui::TreeNode("Controller Layout Reference")) {
+                        if (ImGui::BeginTable("##pad_layout", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg)) {
+                            ImGui::TableSetupColumn("Input", ImGuiTableColumnFlags_WidthFixed, 170.0f);
+                            ImGui::TableSetupColumn("Action (RTS / Possession)", ImGuiTableColumnFlags_WidthStretch);
+                            auto pad_row = [](const char *in, const char *act) {
+                                ImGui::TableNextRow();
+                                ImGui::TableNextColumn(); ImGui::TextUnformatted(in);
+                                ImGui::TableNextColumn(); ImGui::TextUnformatted(act);
+                            };
+                            pad_row("Left Stick",        g_recomp_cfg.controller_swap_sticks ? "Pan Camera (Cursor in Menus)  /  Move (Possession)" : "Move Keeper Hand Cursor  /  Move (Possession)");
+                            pad_row("Right Stick",       g_recomp_cfg.controller_swap_sticks ? "Move Keeper Hand Cursor  /  Look (Possession)" : "Pan Camera  /  Look (Possession)");
+                            pad_row("LT + Right Stick",  "Orbit Camera (Yaw + Pitch) & Precision Cursor");
+                            pad_row("A / RT",            "Left Click (Dig / Pick Up / Select)  /  Primary Attack");
+                            pad_row("B",                 "Right Click (Slap / Drop / Cancel)  /  Secondary Attack");
+                            pad_row("LT (Possession)",   "Secondary Attack / Special");
+                            pad_row("LB / RB",           "Zoom Out / Zoom In  /  Jump & Rally (Possession)");
+                            pad_row("X / Y",             "Pause (P) / Latest Event (Space)");
+                            pad_row("D-Pad Up / Down",   "Jump to Dungeon Heart (H) / Jump to Fight (F)");
+                            pad_row("D-Pad Left / Right","Cycle HUD Panels (Rooms/Spells/Traps/Creatures/Info)");
+                            pad_row("L3 / R3",           "Center Cursor  /  Hold + Stick to Orbit Camera");
+                            pad_row("Back / Start",      "Full-Screen Map (M)  /  Menu & Esc");
+                            pad_row("Back+Start / Guide","Toggle DK2 Recomp Menu (F10)");
+                            ImGui::EndTable();
+                        }
+                        ImGui::TreePop();
+                    }
                 }
 
                 if (ImGui::CollapsingHeader("Audio & Overlay", ImGuiTreeNodeFlags_DefaultOpen)) {

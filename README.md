@@ -41,6 +41,7 @@ Static x86-32-to-C11 recompiler and native Linux SDL2 / OpenGL / Vulkan runtime 
 - **Mouse Wheel Zoom**: Smooth camera zoom in/out.
 - **Frame-Rate-Independent Keyboard Panning**: WASD / Arrow keys (and Q/E rotation) normalized across arbitrary frame rates while still respecting the in-game *Options → Scroll Speed* slider.
 - **Border Scroll Toggle**: Screen-edge mouse scrolling disabled by default so windowed/multi-monitor play feels natural (re-enableable in `F10`).
+- **Full Controller / Gamepad Support**: Plug-and-play SDL2 `SDL_GameController` support (Xbox, DualShock/DualSense, Switch Pro, Steam Deck) with hot-plugging, dual-stick RTS controls (virtual Keeper Hand cursor, 360° yaw-aligned analog camera pan, `LT`/R3 orbit rotation, smooth `LB`/`RB` zoom, `D-Pad` HUD panel cycling & Heart/Fight jumps), automatic First-Person **Possession Mode** FPS controls (Left Stick WASD movement, Right Stick 360° look, `RT`/`LT` attacks), subtle haptic rumble, cinematic skipping, and full `F10` ImGui gamepad navigation (`Guide` or `Back+Start`).
 
 ### In-Game Overlay & Telemetry (`F10`)
 - Dear ImGui menu rendered natively in both OpenGL and Vulkan:
@@ -136,6 +137,15 @@ cmake --build build -j$(nproc)
 | `DK2_TEX_DIR=<path>` | `./textures` | Base directory for `dump/` and `replace/` texture folders |
 | `DK2_DUMP_TEXTURES=1` | `0` | Dump unique 3D textures to `<tex_dir>/dump/` |
 | `DK2_REPLACE_TEXTURES=0` | `1` | Disable texture replacement loading |
+| `DK2_CONTROLLER=0\|1` | `1` | Enable/disable SDL2 gamepad/controller support |
+| `DK2_CONTROLLER_SWAP_STICKS=1` | `0` | Swap Left/Right sticks in RTS mode (LS=Pan / RS=Cursor) |
+| `DK2_CONTROLLER_INVERT_Y=1` | `0` | Invert Y-axis for camera pitch & Possession look |
+| `DK2_CONTROLLER_RUMBLE=0\|1` | `1` | Enable/disable haptic rumble feedback |
+| `DK2_CONTROLLER_DEADZONE=<f>` | `0.15` | Analog stick radial deadzone (`0.05`–`0.40`) |
+| `DK2_CONTROLLER_CURSOR_SPEED=<f>` | `1.0` | Virtual Keeper hand cursor speed (`0.25`–`3.0`) |
+| `DK2_CONTROLLER_PAN_SPEED=<f>` | `1.0` | Analog camera pan speed (`0.25`–`3.0`) |
+| `DK2_CONTROLLER_ROT_SPEED=<f>` | `1.0` | Camera orbit & Possession look speed (`0.25`–`3.0`) |
+| `DK2_CONTROLLER_ZOOM_SPEED=<f>` | `1.0` | Camera zoom speed (`0.25`–`3.0`) |
 
 ### Upscaling Dumped Textures with ComfyUI
 

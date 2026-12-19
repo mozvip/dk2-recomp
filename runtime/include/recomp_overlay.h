@@ -24,6 +24,17 @@ typedef struct RecompConfig {
     bool  disable_border_scroll; /* Disable screen-edge mouse scrolling */
     float key_pan_speed;         /* Keyboard camera pan speed multiplier (default 0.45) */
 
+    /* Controller / Gamepad */
+    bool  controller_enabled;      /* Master enable for SDL_GameController input */
+    bool  controller_swap_sticks;  /* Swap LS/RS in RTS mode (Off: LS=Cursor/RS=Pan, On: LS=Pan/RS=Cursor) */
+    bool  controller_invert_y;     /* Invert Y axis for camera pitch & Possession look */
+    bool  controller_rumble;       /* Subtle haptic feedback on actions */
+    float controller_deadzone;     /* Radial analog stick deadzone (0.05..0.40) */
+    float controller_cursor_speed; /* Virtual Keeper hand cursor speed multiplier (0.25..3.0) */
+    float controller_pan_speed;    /* Analog camera pan speed multiplier (0.25..3.0) */
+    float controller_rot_speed;    /* Analog camera rotation & Possession look multiplier (0.25..3.0) */
+    float controller_zoom_speed;   /* Camera zoom speed multiplier (0.25..3.0) */
+
     /* Audio */
     bool  mute_audio;            /* Mute all audio output */
     float master_volume;         /* 0.0..1.0 master volume multiplier */

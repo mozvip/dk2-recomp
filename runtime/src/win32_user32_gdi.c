@@ -1,4 +1,5 @@
 #include "win32_hle.h"
+#include "recomp_controller.h"
 #include "recomp_overlay.h"
 #include "vk_renderer.h"
 
@@ -150,6 +151,7 @@ void win32_input_set_fb_size(uint32_t w, uint32_t h) {
     g_mouse_y = (int32_t)(g_input_fb_h / 2u);
     g_mouse_dx = 0;
     g_mouse_dy = 0;
+    recomp_controller_sync_cursor(g_mouse_x, g_mouse_y);
 }
 
 static bool     g_quit_requested = false;
@@ -159,6 +161,7 @@ static uint8_t  g_wheel_zoom_vk  = 0;
 static uint32_t g_wheel_zoom_until = 0;
 
 void win32_ui_shutdown(void) {
+    recomp_controller_shutdown();
     recomp_overlay_shutdown();
     vk_renderer_shutdown();
     if (g_sdl_window) {
@@ -247,6 +250,15 @@ void win32_pump_sdl_events(void) {
                 SDL_SetRelativeMouseMode(SDL_FALSE);
             }
             recomp_overlay_toggle();
+            continue;
+        }
+        if (recomp_controller_handle_event(&ev)) {
+            if (g_mmb_rotating || g_rmb_panning || g_rmb_down) {
+                g_mmb_rotating = false;
+                g_rmb_panning = false;
+                g_rmb_down = false;
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+            }
             continue;
         }
         if (recomp_overlay_process_event(&ev)) {
@@ -356,6 +368,7 @@ void win32_pump_sdl_events(void) {
                 if (dy) push_di_event(true, 4u /* DIMOFS_Y */, (uint32_t)dy);
                 g_mouse_x = nx;
                 g_mouse_y = ny;
+                recomp_controller_sync_cursor(nx, ny);
                 uint32_t wp = (g_mouse_btn[0] ? 1u : 0u) | (g_mouse_btn[1] ? 2u : 0u) | (g_mouse_btn[2] ? 16u : 0u);
                 uint32_t lp = ((uint32_t)(ny & 0xFFFF) << 16) | (uint32_t)(nx & 0xFFFF);
                 push_win_msg(0x0200u /* WM_MOUSEMOVE */, wp, lp);
@@ -423,6 +436,7 @@ void win32_pump_sdl_events(void) {
                 if (bdy) { g_mouse_dy += bdy; push_di_event(true, 4u /* DIMOFS_Y */, (uint32_t)bdy); }
                 g_mouse_x = nx;
                 g_mouse_y = ny;
+                recomp_controller_sync_cursor(nx, ny);
                 uint32_t lp = ((uint32_t)(ny & 0xFFFF) << 16) | (uint32_t)(nx & 0xFFFF);
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     g_mouse_btn[0] = down ? 0x80u : 0x00u;
@@ -507,6 +521,53 @@ void win32_input_inject_key(uint8_t dik, uint8_t vk, bool down) {
     }
 }
 
+void win32_input_inject_mouse_button(int button_idx, bool down) {
+    uint32_t lp = ((uint32_t)(g_mouse_y & 0xFFFF) << 16) | (uint32_t)(g_mouse_x & 0xFFFF);
+    if (button_idx == 0) {
+        g_mouse_btn[0] = down ? 0x80u : 0x00u;
+        push_di_event(true, 12u /* DIMOFS_BUTTON0 */, down ? 0x80u : 0x00u);
+        push_win_msg(down ? 0x0201u /* WM_LBUTTONDOWN */ : 0x0202u /* WM_LBUTTONUP */, down ? 1u : 0u, lp);
+    } else if (button_idx == 1) {
+        g_mouse_btn[1] = down ? 0x80u : 0x00u;
+        push_di_event(true, 13u /* DIMOFS_BUTTON1 */, down ? 0x80u : 0x00u);
+        push_win_msg(down ? 0x0204u /* WM_RBUTTONDOWN */ : 0x0205u /* WM_RBUTTONUP */, down ? 2u : 0u, lp);
+    }
+}
+
+void win32_input_inject_mouse_move_abs(int32_t nx, int32_t ny) {
+    if (nx < 0) nx = 0; else if (nx >= (int32_t)g_input_fb_w) nx = (int32_t)g_input_fb_w - 1;
+    if (ny < 0) ny = 0; else if (ny >= (int32_t)g_input_fb_h) ny = (int32_t)g_input_fb_h - 1;
+    int32_t dx = nx - g_mouse_x;
+    int32_t dy = ny - g_mouse_y;
+    if (dx == 0 && dy == 0) return;
+    g_mouse_dx += dx;
+    g_mouse_dy += dy;
+    if (dx) push_di_event(true, 0u /* DIMOFS_X */, (uint32_t)dx);
+    if (dy) push_di_event(true, 4u /* DIMOFS_Y */, (uint32_t)dy);
+    g_mouse_x = nx;
+    g_mouse_y = ny;
+    uint32_t wp = (g_mouse_btn[0] ? 1u : 0u) | (g_mouse_btn[1] ? 2u : 0u) | (g_mouse_btn[2] ? 16u : 0u);
+    uint32_t lp = ((uint32_t)(ny & 0xFFFF) << 16) | (uint32_t)(nx & 0xFFFF);
+    push_win_msg(0x0200u /* WM_MOUSEMOVE */, wp, lp);
+}
+
+void win32_input_inject_mouse_move_rel(int32_t dx, int32_t dy) {
+    if (dx == 0 && dy == 0) return;
+    g_mouse_dx += dx;
+    g_mouse_dy += dy;
+    if (dx) push_di_event(true, 0u /* DIMOFS_X */, (uint32_t)dx);
+    if (dy) push_di_event(true, 4u /* DIMOFS_Y */, (uint32_t)dy);
+    int32_t nx = g_mouse_x + dx;
+    int32_t ny = g_mouse_y + dy;
+    if (nx < 0) nx = 0; else if (nx >= (int32_t)g_input_fb_w) nx = (int32_t)g_input_fb_w - 1;
+    if (ny < 0) ny = 0; else if (ny >= (int32_t)g_input_fb_h) ny = (int32_t)g_input_fb_h - 1;
+    g_mouse_x = nx;
+    g_mouse_y = ny;
+    uint32_t wp = (g_mouse_btn[0] ? 1u : 0u) | (g_mouse_btn[1] ? 2u : 0u) | (g_mouse_btn[2] ? 16u : 0u);
+    uint32_t lp = ((uint32_t)(ny & 0xFFFF) << 16) | (uint32_t)(nx & 0xFFFF);
+    push_win_msg(0x0200u /* WM_MOUSEMOVE */, wp, lp);
+}
+
 void win32_input_consume_mouse(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t buttons[4]) {
     win32_pump_sdl_events();
     *dx = g_mouse_dx; g_mouse_dx = 0;
@@ -541,6 +602,86 @@ uint32_t win32_input_pop_di_events(bool is_mouse, uint32_t max_items, bool peek_
     return n;
 }
 
+static void apply_camera_rotation(CpuState *c, int32_t rdx, int32_t rdy, double sens) {
+    if (!g_dk2_camera_va || (rdx == 0 && rdy == 0) ||
+        g_dk2_camera_va + 0xe00u > c->mem_size) return;
+    if (sens < 0.2) sens = 0.2;
+    if (sens > 10.0) sens = 10.0;
+    int16_t dyaw   = (int16_t)(-rdx * sens);
+    int16_t droll  = 0;
+    int16_t dpitch = (int16_t)(-rdy * sens * 0.6);
+    if (dyaw != 0 || dpitch != 0) {
+        uint32_t saved_esp = c->esp;
+        c->esp -= 12u;
+        uint32_t p_yaw   = c->esp;
+        uint32_t p_roll  = c->esp + 4u;
+        uint32_t p_pitch = c->esp + 8u;
+        /* CCamera::addRotation (0x00449d40) expects 11-bit modular angles (0..2047) */
+        mem_w16(c, p_yaw,   (uint16_t)((uint32_t)dyaw   & 0x07FFu));
+        mem_w16(c, p_roll,  (uint16_t)((uint32_t)droll  & 0x07FFu));
+        mem_w16(c, p_pitch, (uint16_t)((uint32_t)dpitch & 0x07FFu));
+        /* Temporarily unlock pitch flag (bit 0x04) in standard overhead camera modes */
+        uint8_t flags_orig = mem_r8(c, g_dk2_camera_va + 0xd92u);
+        uint32_t mode = mem_r32(c, g_dk2_camera_va + 0xda8u);
+        bool unlock_pitch = (mode != 2u && mode != 10u && mode != 11u);
+        if (unlock_pitch) mem_w8(c, g_dk2_camera_va + 0xd92u, (uint8_t)(flags_orig & ~0x04u));
+        cpu_push32(c, p_pitch);
+        cpu_push32(c, p_roll);
+        cpu_push32(c, p_yaw);
+        c->ecx = g_dk2_camera_va;
+        cpu_push32(c, 0xDEAD0009u);
+        recomp_call_indirect(c, 0x00449d40u);
+        if (unlock_pitch) mem_w8(c, g_dk2_camera_va + 0xd92u, flags_orig);
+        c->esp = saved_esp;
+    }
+}
+
+static void apply_camera_pan(CpuState *c, int32_t pdx, int32_t pdy, double sens) {
+    if (!g_dk2_camera_va || (pdx == 0 && pdy == 0) ||
+        g_dk2_camera_va + 0xe00u > c->mem_size) return;
+    if (sens < 0.1) sens = 0.1;
+    if (sens > 10.0) sens = 10.0;
+    uint32_t yaw = (uint32_t)(mem_r16(c, g_dk2_camera_va + 0xd84u) & 0x07FFu);
+    int32_t sin_v = (int32_t)mem_r32(c, 0x006c1488u + yaw * 4u);
+    int32_t cos_v = (int32_t)mem_r32(c, 0x006c1c88u + yaw * 4u);
+    int32_t zoom  = (int32_t)mem_r32(c, g_dk2_camera_va + 0xd80u);
+    if (zoom < 16384) zoom = 16384;
+    /* Screen-plane delta rotated by camera yaw and scaled by zoom distance */
+    double scale = ((double)zoom / 8192.0) * 10.0 * sens;
+    int32_t ix = (int32_t)(pdx * scale);
+    int32_t iy = (int32_t)(pdy * scale);
+    int32_t wx = (int32_t)(((int64_t)ix * cos_v - (int64_t)iy * sin_v) >> 16);
+    int32_t wy = (int32_t)(((int64_t)iy * cos_v + (int64_t)ix * sin_v) >> 16);
+    if (wx != 0 || wy != 0) {
+        uint32_t saved_esp = c->esp;
+        c->esp -= 12u;
+        uint32_t p_vec = c->esp;
+        mem_w32(c, p_vec + 0u, (uint32_t)wx);
+        mem_w32(c, p_vec + 4u, (uint32_t)wy);
+        mem_w32(c, p_vec + 8u, 0u);
+        cpu_push32(c, p_vec);
+        c->ecx = g_dk2_camera_va;
+        cpu_push32(c, 0xDEAD000Au);
+        recomp_call_indirect(c, 0x00449bd0u);
+        c->esp = saved_esp;
+    }
+}
+
+static void apply_camera_zoom(CpuState *c, int32_t zoom_thousandths) {
+    if (!g_dk2_camera_va || zoom_thousandths == 0 ||
+        g_dk2_camera_va + 0xe00u > c->mem_size) return;
+    int32_t cur_zoom = (int32_t)mem_r32(c, g_dk2_camera_va + 0xd80u);
+    if (cur_zoom < 16384) cur_zoom = 16384;
+    int32_t delta = (int32_t)(((int64_t)cur_zoom * (int64_t)zoom_thousandths) / 1000);
+    if (delta == 0) delta = (zoom_thousandths > 0) ? 1 : -1;
+    uint32_t saved_esp = c->esp;
+    cpu_push32(c, (uint32_t)delta);
+    c->ecx = g_dk2_camera_va;
+    cpu_push32(c, 0xDEAD000Bu);
+    recomp_call_indirect(c, 0x00449ca0u);
+    c->esp = saved_esp;
+}
+
 void win32_input_pump_listeners(CpuState *c) {
     static bool s_in_input_pump = false;
     if (s_in_input_pump || !c || !c->mem) return;
@@ -551,6 +692,23 @@ void win32_input_pump_listeners(CpuState *c) {
     uint32_t saved_eax = c->eax, saved_ecx = c->ecx, saved_edx = c->edx;
     uint32_t saved_ebx = c->ebx, saved_esi = c->esi, saved_edi = c->edi;
     uint32_t saved_ebp = c->ebp, saved_eip = c->eip;
+
+    /* 0. Tick SDL2 game controller before pumping DI listeners (zero-frame latency) */
+    bool is_possession = false;
+    bool rts_camera_free = false;
+    if (g_dk2_camera_va && g_dk2_camera_va + 0xe00u <= c->mem_size) {
+        uint32_t mode  = mem_r32(c, g_dk2_camera_va + 0xda8u);
+        uint8_t  flags = mem_r8(c, g_dk2_camera_va + 0xd92u);
+        uint32_t anim  = mem_r32(c, g_dk2_camera_va + 0xdd8u);
+        is_possession = (mode == 2u || mode == 10u || mode == 11u);
+        rts_camera_free = !is_possession && mode != 0u && mode != 7u && mode != 18u &&
+                          ((flags & 0x40u) == 0u) && (anim == 0u);
+    }
+    int32_t pad_pan_dx = 0, pad_pan_dy = 0;
+    int32_t pad_rot_dx = 0, pad_rot_dy = 0;
+    int32_t pad_zoom_delta = 0;
+    recomp_controller_tick(g_input_fb_w, g_input_fb_h, is_possession, rts_camera_free,
+                           &pad_pan_dx, &pad_pan_dy, &pad_rot_dx, &pad_rot_dy, &pad_zoom_delta);
 
     /* 1. Process pending add/remove listener command (normally done by thread 0x005da3e0) */
     uint32_t cmd = mem_r32(c, disp + 0x04u);
@@ -581,79 +739,29 @@ void win32_input_pump_listeners(CpuState *c) {
         }
     }
 
-    /* 3. Apply modern middle-mouse-button camera rotation (yaw + pitch) directly via CCamera::addRotation */
-    if (g_dk2_camera_va && (g_cam_rot_dx != 0 || g_cam_rot_dy != 0) &&
-        g_dk2_camera_va + 0xe00u <= c->mem_size) {
-        int32_t rdx = g_cam_rot_dx;
-        int32_t rdy = g_cam_rot_dy;
-        g_cam_rot_dx = 0;
-        g_cam_rot_dy = 0;
-        double s_rot_sens = (double)g_recomp_cfg.rot_sens;
-        if (s_rot_sens < 0.2) s_rot_sens = 0.2;
-        if (s_rot_sens > 10.0) s_rot_sens = 10.0;
-        int16_t dyaw   = (int16_t)(-rdx * s_rot_sens);
-        int16_t droll  = 0;
-        int16_t dpitch = (int16_t)(-rdy * s_rot_sens * 0.6);
-        if (dyaw != 0 || dpitch != 0) {
-            uint32_t saved_esp = c->esp;
-            c->esp -= 12u;
-            uint32_t p_yaw   = c->esp;
-            uint32_t p_roll  = c->esp + 4u;
-            uint32_t p_pitch = c->esp + 8u;
-            /* CCamera::addRotation (0x00449d40) expects 11-bit modular angles (0..2047) */
-            mem_w16(c, p_yaw,   (uint16_t)((uint32_t)dyaw   & 0x07FFu));
-            mem_w16(c, p_roll,  (uint16_t)((uint32_t)droll  & 0x07FFu));
-            mem_w16(c, p_pitch, (uint16_t)((uint32_t)dpitch & 0x07FFu));
-            /* Temporarily unlock pitch flag (bit 0x04) in standard overhead camera modes */
-            uint8_t flags_orig = mem_r8(c, g_dk2_camera_va + 0xd92u);
-            uint32_t mode = mem_r32(c, g_dk2_camera_va + 0xda8u);
-            bool unlock_pitch = (mode != 2u && mode != 10u && mode != 11u);
-            if (unlock_pitch) mem_w8(c, g_dk2_camera_va + 0xd92u, (uint8_t)(flags_orig & ~0x04u));
-            cpu_push32(c, p_pitch);
-            cpu_push32(c, p_roll);
-            cpu_push32(c, p_yaw);
-            c->ecx = g_dk2_camera_va;
-            cpu_push32(c, 0xDEAD0009u);
-            recomp_call_indirect(c, 0x00449d40u);
-            if (unlock_pitch) mem_w8(c, g_dk2_camera_va + 0xd92u, flags_orig);
-            c->esp = saved_esp;
-        }
+    /* 3. Apply modern middle-mouse-button & controller camera rotation via CCamera::addRotation */
+    if (g_cam_rot_dx != 0 || g_cam_rot_dy != 0) {
+        int32_t rdx = g_cam_rot_dx, rdy = g_cam_rot_dy;
+        g_cam_rot_dx = 0; g_cam_rot_dy = 0;
+        apply_camera_rotation(c, rdx, rdy, (double)g_recomp_cfg.rot_sens);
+    }
+    if (pad_rot_dx != 0 || pad_rot_dy != 0) {
+        apply_camera_rotation(c, pad_rot_dx, pad_rot_dy, 1.5);
     }
 
-    /* 4. Apply modern right-mouse-button drag panning via CCamera::addPosition (0x00449bd0) */
-    if (g_dk2_camera_va && (g_cam_pan_dx != 0 || g_cam_pan_dy != 0) &&
-        g_dk2_camera_va + 0xe00u <= c->mem_size) {
-        int32_t pdx = g_cam_pan_dx;
-        int32_t pdy = g_cam_pan_dy;
-        g_cam_pan_dx = 0;
-        g_cam_pan_dy = 0;
-        double s_pan_sens = (double)g_recomp_cfg.pan_sens;
-        if (s_pan_sens < 0.1) s_pan_sens = 0.1;
-        if (s_pan_sens > 10.0) s_pan_sens = 10.0;
-        uint32_t yaw = (uint32_t)(mem_r16(c, g_dk2_camera_va + 0xd84u) & 0x07FFu);
-        int32_t sin_v = (int32_t)mem_r32(c, 0x006c1488u + yaw * 4u);
-        int32_t cos_v = (int32_t)mem_r32(c, 0x006c1c88u + yaw * 4u);
-        int32_t zoom  = (int32_t)mem_r32(c, g_dk2_camera_va + 0xd80u);
-        if (zoom < 16384) zoom = 16384;
-        /* Grab-and-pull screen delta rotated by camera yaw and scaled by zoom distance */
-        double scale = ((double)zoom / 8192.0) * 10.0 * s_pan_sens;
-        int32_t ix = (int32_t)(pdx * scale);
-        int32_t iy = (int32_t)(pdy * scale);
-        int32_t wx = (int32_t)(((int64_t)ix * cos_v - (int64_t)iy * sin_v) >> 16);
-        int32_t wy = (int32_t)(((int64_t)iy * cos_v + (int64_t)ix * sin_v) >> 16);
-        if (wx != 0 || wy != 0) {
-            uint32_t saved_esp = c->esp;
-            c->esp -= 12u;
-            uint32_t p_vec = c->esp;
-            mem_w32(c, p_vec + 0u, (uint32_t)wx);
-            mem_w32(c, p_vec + 4u, (uint32_t)wy);
-            mem_w32(c, p_vec + 8u, 0u);
-            cpu_push32(c, p_vec);
-            c->ecx = g_dk2_camera_va;
-            cpu_push32(c, 0xDEAD000Au);
-            recomp_call_indirect(c, 0x00449bd0u);
-            c->esp = saved_esp;
-        }
+    /* 4. Apply modern right-mouse-button & controller camera panning via CCamera::addPosition */
+    if (g_cam_pan_dx != 0 || g_cam_pan_dy != 0) {
+        int32_t pdx = g_cam_pan_dx, pdy = g_cam_pan_dy;
+        g_cam_pan_dx = 0; g_cam_pan_dy = 0;
+        apply_camera_pan(c, pdx, pdy, (double)g_recomp_cfg.pan_sens);
+    }
+    if (pad_pan_dx != 0 || pad_pan_dy != 0) {
+        apply_camera_pan(c, pad_pan_dx, pad_pan_dy, 1.0);
+    }
+
+    /* 5. Apply smooth controller camera zoom via CCamera::addZoom */
+    if (pad_zoom_delta != 0) {
+        apply_camera_zoom(c, pad_zoom_delta);
     }
 
     c->eax = saved_eax; c->ecx = saved_ecx; c->edx = saved_edx;
@@ -665,7 +773,8 @@ void win32_input_pump_listeners(CpuState *c) {
 void *win32_ensure_sdl_window(const char *title, int width, int height) {
     recomp_config_init();
     if (!g_sdl_window) {
-        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) == 0) {
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) == 0) {
+            recomp_controller_init();
             bool use_vk = vk_renderer_is_enabled();
             if (!use_vk) {
                 SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -1082,6 +1191,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
     if (strcmp(name, "SetCursorPos") == 0) {
         g_mouse_x = (int32_t)stdcall_arg(c, 0);
         g_mouse_y = (int32_t)stdcall_arg(c, 1);
+        recomp_controller_sync_cursor(g_mouse_x, g_mouse_y);
         stdcall_ret(c, 2, 1);
         return true;
     }

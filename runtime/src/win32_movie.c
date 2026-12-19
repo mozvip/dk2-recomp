@@ -1,4 +1,5 @@
 #include "win32_hle.h"
+#include "recomp_controller.h"
 
 #include <SDL.h>
 #include <libavcodec/avcodec.h>
@@ -27,6 +28,9 @@ static bool poll_movie_skip(void) {
             }
         }
         if (ev.type == SDL_MOUSEBUTTONDOWN) {
+            return true;
+        }
+        if (recomp_controller_is_skip_event(&ev)) {
             return true;
         }
     }
@@ -152,6 +156,10 @@ void win32_play_movie(CpuState *c, uint32_t path_va) {
         if (stale.type == SDL_QUIT) {
             win32_hle_shutdown();
             exit(0);
+        }
+        if (stale.type == SDL_CONTROLLERDEVICEADDED ||
+            stale.type == SDL_CONTROLLERDEVICEREMOVED) {
+            recomp_controller_handle_event(&stale);
         }
     }
 

@@ -35,6 +35,10 @@ void  win32_input_get_cursor(int32_t *x, int32_t *y);
 void  win32_input_set_fb_size(uint32_t w, uint32_t h);
 void  win32_input_register_camera(uint32_t cam_va);
 bool  win32_input_scroll_keys_held(void);
+void  win32_input_inject_key(uint8_t dik, uint8_t vk, bool down);
+void  win32_input_inject_mouse_button(int button_idx, bool down);
+void  win32_input_inject_mouse_move_abs(int32_t nx, int32_t ny);
+void  win32_input_inject_mouse_move_rel(int32_t dx, int32_t dy);
 
 /* Aspect-ratio-preserving centered viewport (pillarbox/letterbox) */
 static inline void win32_compute_aspect_viewport(int win_w, int win_h, uint32_t fb_w, uint32_t fb_h,
