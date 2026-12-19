@@ -78,8 +78,12 @@ int main(int argc, char **argv) {
     char extra_args[512] = {0};
 
     const char *ren_env = getenv("DK2_RENDERER");
-    if (ren_env && strcasecmp(ren_env, "vulkan") == 0) {
-        vk_renderer_set_enabled(true);
+    if (ren_env) {
+        if (strcasecmp(ren_env, "opengl") == 0 || strcasecmp(ren_env, "gl") == 0) {
+            vk_renderer_set_enabled(false);
+        } else if (strcasecmp(ren_env, "vulkan") == 0 || strcasecmp(ren_env, "vk") == 0) {
+            vk_renderer_set_enabled(true);
+        }
     }
 
     for (int i = 1; i < argc; i++) {

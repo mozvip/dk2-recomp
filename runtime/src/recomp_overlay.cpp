@@ -710,7 +710,7 @@ static void draw_main_menu(const RecompFrameStats *stats, const PerfSummary &p, 
                     }
                     ImGui::Separator();
                     if (!vk_renderer_is_enabled()) {
-                        ImGui::TextDisabled("Launch with --vulkan to enable SSAO, Bloom, PBR & Ray Tracing.");
+                        ImGui::TextDisabled("Running on OpenGL. Use default Vulkan backend for SSAO, Bloom, PBR & Ray Tracing.");
                     } else {
                         ImGui::BeginDisabled(!g_recomp_cfg.enhancements_enabled);
                         ImGui::Checkbox("Normal & Roughness Mapping (PBR)", &g_recomp_cfg.vk_pbr_enabled);

@@ -32,6 +32,27 @@ typedef struct {
 } RtLight;
 
 typedef struct {
+    float   rel_pos_wsum[3]; /* Luminance^2-weighted sum of camera-relative positions */
+    float   col_wsum[3];     /* Luminance^2-weighted sum of RGB colors */
+    float   weight_sum;      /* Total clustering weight */
+    float   pos_ref[3];      /* Current weighted centroid (camera-relative) */
+    float   radius;
+    float   power;
+    uint8_t kind;            /* 0 = additive emitter (torch/spell), 1 = emissive surface (lava) */
+} RtRawLight;
+
+typedef struct {
+    float   world_pos[3];    /* Temporally smoothed absolute world position */
+    float   color[3];        /* Temporally smoothed RGB color */
+    float   radius;          /* Temporally smoothed area light radius */
+    float   power;           /* Temporally smoothed power */
+    float   visibility;      /* Smooth 0..1 fade-in / fade-out envelope */
+    uint8_t kind;            /* 0 = additive emitter, 1 = emissive surface */
+    uint8_t missed_frames;   /* Consecutive frames without matching raw cluster */
+    bool    matched;
+} RtTrackedLight;
+
+typedef struct {
     float    cam_r0[4];
     float    cam_r1[4];
     float    cam_r2[4];
@@ -112,6 +133,8 @@ typedef struct {
     float           vp_x0, vp_y0, vp_w, vp_h;
     uint32_t        tri_count;
     uint32_t        light_count;
+    uint32_t        raw_light_count;
+    RtRawLight      raw_lights[VK_RT_MAX_LIGHTS];
 } RtFrame;
 
 static bool             g_rt_ready        = false;
@@ -124,6 +147,9 @@ static uint32_t         g_hist_idx        = 0;
 static bool             g_has_prev_cam    = false;
 static VkDk2Camera      g_prev_cam        = {0};
 static bool             g_prev_full_pt    = false;
+static RtTrackedLight   g_tracked_lights[VK_RT_MAX_LIGHTS];
+static uint32_t         g_tracked_light_count = 0;
+static float            g_prev_time_sec   = -1.0f;
 
 static VkImageView      g_scene_view      = VK_NULL_HANDLE;
 static VkSampler        g_scene_sampler   = VK_NULL_HANDLE;
@@ -916,6 +942,8 @@ void vk_rt_shutdown(void) {
     g_rt_desc_pool = VK_NULL_HANDLE;
     g_rt_ready = false;
     g_has_prev_cam = false;
+    g_tracked_light_count = 0;
+    g_prev_time_sec = -1.0f;
 }
 
 bool vk_rt_is_ready(void) {
@@ -936,6 +964,7 @@ void vk_rt_begin_frame(uint32_t frame_idx, const VkDk2Camera *cam,
     RtFrame *rf = &g_rt_frames[frame_idx % VK_RT_MAX_FRAMES];
     rf->tri_count = 0;
     rf->light_count = 0;
+    rf->raw_light_count = 0;
     rf->fb_w = fb_w ? fb_w : 1024u;
     rf->fb_h = fb_h ? fb_h : 768u;
     rf->vp_x0 = vp_x0;
@@ -946,44 +975,226 @@ void vk_rt_begin_frame(uint32_t frame_idx, const VkDk2Camera *cam,
     else     memset(&rf->cam, 0, sizeof(rf->cam));
 }
 
-static void rt_add_clustered_light(RtFrame *rf, float px, float py, float pz,
-                                   float r, float g, float b, float radius, float power) {
+static void rt_add_raw_light(RtFrame *rf, float px, float py, float pz,
+                             float r, float g, float b, float radius, float power, uint8_t kind) {
     float luma = r * 0.299f + g * 0.587f + b * 0.114f;
-    if (luma < 0.12f) return;
+    if (luma < 0.06f) return;
 
-    /* Merge with an existing nearby light to avoid duplicate lights on multi-quad flames */
-    const float merge_dist2 = 0.55f * 0.55f;
-    for (uint32_t i = 0; i < rf->light_count; i++) {
-        RtLight *L = &rf->light_mapped[i];
-        float dx = L->pos_radius[0] - px;
-        float dy = L->pos_radius[1] - py;
-        float dz = L->pos_radius[2] - pz;
+    /* Smoothstep ramp over [0.06, 0.24] prevents abrupt on/off blinking when flame frames dim */
+    float t = (luma - 0.06f) * (1.0f / 0.18f);
+    if (t > 1.0f) t = 1.0f;
+    float fade = t * t * (3.0f - 2.0f * t);
+    float eff_power = power * fade;
+    float w = luma * eff_power;
+    float w2 = w * w + 1e-5f;
+
+    /* Merge nearby quads of the same light source using luminance^2 weighting so bright
+     * flame cores dominate dim sparks and results are independent of particle draw order */
+    const float merge_r = (kind == 0u) ? 0.85f : 0.95f;
+    const float merge_dist2 = merge_r * merge_r;
+    for (uint32_t i = 0; i < rf->raw_light_count; i++) {
+        RtRawLight *L = &rf->raw_lights[i];
+        if (L->kind != kind) continue;
+        float dx = L->pos_ref[0] - px;
+        float dy = L->pos_ref[1] - py;
+        float dz = L->pos_ref[2] - pz;
         if (dx * dx + dy * dy + dz * dz < merge_dist2) {
-            L->col_power[0] = (L->col_power[0] + r) * 0.5f;
-            L->col_power[1] = (L->col_power[1] + g) * 0.5f;
-            L->col_power[2] = (L->col_power[2] + b) * 0.5f;
-            if (power > L->col_power[3]) L->col_power[3] = power;
+            L->rel_pos_wsum[0] += px * w2;
+            L->rel_pos_wsum[1] += py * w2;
+            L->rel_pos_wsum[2] += pz * w2;
+            L->col_wsum[0]     += r * w2;
+            L->col_wsum[1]     += g * w2;
+            L->col_wsum[2]     += b * w2;
+            L->weight_sum      += w2;
+            float inv_w = 1.0f / L->weight_sum;
+            L->pos_ref[0] = L->rel_pos_wsum[0] * inv_w;
+            L->pos_ref[1] = L->rel_pos_wsum[1] * inv_w;
+            L->pos_ref[2] = L->rel_pos_wsum[2] * inv_w;
+            if (eff_power > L->power) L->power = eff_power;
+            if (radius > L->radius)   L->radius = radius;
             return;
         }
     }
 
-    if (rf->light_count >= VK_RT_MAX_LIGHTS) return;
-    RtLight *L = &rf->light_mapped[rf->light_count++];
-    L->pos_radius[0] = px;
-    L->pos_radius[1] = py;
-    L->pos_radius[2] = pz;
-    L->pos_radius[3] = radius;
-    L->col_power[0]  = r;
-    L->col_power[1]  = g;
-    L->col_power[2]  = b;
-    L->col_power[3]  = power;
+    if (rf->raw_light_count >= VK_RT_MAX_LIGHTS) return;
+    RtRawLight *L = &rf->raw_lights[rf->raw_light_count++];
+    L->rel_pos_wsum[0] = px * w2;
+    L->rel_pos_wsum[1] = py * w2;
+    L->rel_pos_wsum[2] = pz * w2;
+    L->col_wsum[0]     = r * w2;
+    L->col_wsum[1]     = g * w2;
+    L->col_wsum[2]     = b * w2;
+    L->weight_sum      = w2;
+    L->pos_ref[0]      = px;
+    L->pos_ref[1]      = py;
+    L->pos_ref[2]      = pz;
+    L->radius          = radius;
+    L->power           = eff_power;
+    L->kind            = kind;
+}
+
+/* Temporally stabilize clustered lights in absolute world space so animated torch flame
+ * sprites produce a smooth warm glow instead of frame-to-frame popping or strobing. */
+static void rt_stabilize_lights(RtFrame *rf, float time_sec) {
+    float dt = 1.0f / 60.0f;
+    if (g_prev_time_sec >= 0.0f) {
+        float raw_dt = time_sec - g_prev_time_sec;
+        if (raw_dt < -300.0f) raw_dt += 600.0f; /* 600s SDL_GetTicks wrap */
+        if (raw_dt > 0.001f && raw_dt < 0.25f) dt = raw_dt;
+    }
+    g_prev_time_sec = time_sec;
+    if (dt < 0.004f) dt = 0.004f;
+    if (dt > 0.05f)  dt = 0.05f;
+
+    bool reset_tracker = !g_has_prev_cam;
+    if (!reset_tracker) {
+        float cdx = rf->cam.pos[0] - g_prev_cam.pos[0];
+        float cdy = rf->cam.pos[1] - g_prev_cam.pos[1];
+        float cdz = rf->cam.pos[2] - g_prev_cam.pos[2];
+        if (cdx * cdx + cdy * cdy + cdz * cdz > 25.0f * 25.0f) {
+            reset_tracker = true;
+        }
+    }
+    if (reset_tracker) {
+        g_tracked_light_count = 0;
+    }
+
+    for (uint32_t j = 0; j < g_tracked_light_count; j++) {
+        g_tracked_lights[j].matched = false;
+    }
+
+    const float vis_up = 1.0f - expf(-dt * 12.0f);
+
+    for (uint32_t i = 0; i < rf->raw_light_count; i++) {
+        const RtRawLight *raw = &rf->raw_lights[i];
+        float inv_w = 1.0f / raw->weight_sum;
+        float wx = raw->pos_ref[0] + rf->cam.pos[0];
+        float wy = raw->pos_ref[1] + rf->cam.pos[1];
+        float wz = raw->pos_ref[2] + rf->cam.pos[2];
+        float cr = raw->col_wsum[0] * inv_w;
+        float cg = raw->col_wsum[1] * inv_w;
+        float cb = raw->col_wsum[2] * inv_w;
+
+        const float match_r = (raw->kind == 0u) ? 1.10f : 1.15f;
+        float best_d2 = match_r * match_r;
+        int best_j = -1;
+        for (uint32_t j = 0; j < g_tracked_light_count; j++) {
+            const RtTrackedLight *T = &g_tracked_lights[j];
+            if (T->matched || T->kind != raw->kind) continue;
+            float dx = T->world_pos[0] - wx;
+            float dy = T->world_pos[1] - wy;
+            float dz = T->world_pos[2] - wz;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_j = (int)j;
+            }
+        }
+
+        if (best_j >= 0) {
+            RtTrackedLight *T = &g_tracked_lights[best_j];
+            float dist = sqrtf(best_d2);
+            float pos_rate, col_rate;
+            if (raw->kind == 0u) {
+                /* Strongly damp tiny flame wobble; track fast-moving fireballs/spells promptly */
+                float move_t = (dist - 0.15f) * 2.0f;
+                if (move_t < 0.0f) move_t = 0.0f;
+                if (move_t > 1.0f) move_t = 1.0f;
+                pos_rate = 3.5f + move_t * 18.5f;
+                col_rate = 4.5f;
+            } else {
+                pos_rate = 2.0f;
+                col_rate = 2.5f;
+            }
+            float pos_a = 1.0f - expf(-dt * pos_rate);
+            float col_a = 1.0f - expf(-dt * col_rate);
+
+            T->world_pos[0] += (wx - T->world_pos[0]) * pos_a;
+            T->world_pos[1] += (wy - T->world_pos[1]) * pos_a;
+            T->world_pos[2] += (wz - T->world_pos[2]) * pos_a;
+            T->color[0]     += (cr - T->color[0]) * col_a;
+            T->color[1]     += (cg - T->color[1]) * col_a;
+            T->color[2]     += (cb - T->color[2]) * col_a;
+            T->radius       += (raw->radius - T->radius) * col_a;
+            T->power        += (raw->power  - T->power)  * col_a;
+            T->visibility   += (1.0f - T->visibility) * vis_up;
+            T->missed_frames = 0;
+            T->matched       = true;
+        } else {
+            uint32_t slot = g_tracked_light_count;
+            if (slot >= VK_RT_MAX_LIGHTS) {
+                /* Evict the dimmest unmatched tracked light if table is full */
+                float min_vis = 2.0f;
+                for (uint32_t j = 0; j < g_tracked_light_count; j++) {
+                    if (!g_tracked_lights[j].matched && g_tracked_lights[j].visibility < min_vis) {
+                        min_vis = g_tracked_lights[j].visibility;
+                        slot = j;
+                    }
+                }
+                if (slot >= VK_RT_MAX_LIGHTS) continue;
+            } else {
+                g_tracked_light_count++;
+            }
+            RtTrackedLight *T = &g_tracked_lights[slot];
+            T->world_pos[0]  = wx;
+            T->world_pos[1]  = wy;
+            T->world_pos[2]  = wz;
+            T->color[0]      = cr;
+            T->color[1]      = cg;
+            T->color[2]      = cb;
+            T->radius        = raw->radius;
+            T->power         = raw->power;
+            T->visibility    = reset_tracker ? 1.0f : 0.30f;
+            T->kind          = raw->kind;
+            T->missed_frames = 0;
+            T->matched       = true;
+        }
+    }
+
+    const float hold_decay = expf(-dt * 1.0f);
+    const float fade_decay = expf(-dt * 9.0f);
+    uint32_t write_idx = 0;
+    for (uint32_t j = 0; j < g_tracked_light_count; j++) {
+        RtTrackedLight *T = &g_tracked_lights[j];
+        if (!T->matched) {
+            if (T->missed_frames < 255u) T->missed_frames++;
+            /* Hold briefly across 1..3 missed frames (sprite blink / brief creature occlusion),
+             * then fade out smoothly instead of snapping off */
+            T->visibility *= (T->missed_frames <= 3u) ? hold_decay : fade_decay;
+            if (T->visibility < 0.025f || T->missed_frames > 30u) {
+                continue;
+            }
+        }
+        if (write_idx != j) {
+            g_tracked_lights[write_idx] = *T;
+        }
+        write_idx++;
+    }
+    g_tracked_light_count = write_idx;
+
+    uint32_t out_cnt = 0;
+    for (uint32_t j = 0; j < g_tracked_light_count && out_cnt < VK_RT_MAX_LIGHTS; j++) {
+        const RtTrackedLight *T = &g_tracked_lights[j];
+        float eff_pow = T->power * T->visibility;
+        if (eff_pow < 0.04f) continue;
+        RtLight *L = &rf->light_mapped[out_cnt++];
+        L->pos_radius[0] = T->world_pos[0] - rf->cam.pos[0];
+        L->pos_radius[1] = T->world_pos[1] - rf->cam.pos[1];
+        L->pos_radius[2] = T->world_pos[2] - rf->cam.pos[2];
+        L->pos_radius[3] = T->radius;
+        L->col_power[0]  = T->color[0];
+        L->col_power[1]  = T->color[1];
+        L->col_power[2]  = T->color[2];
+        L->col_power[3]  = eff_pow;
+    }
+    rf->light_count = out_cnt;
 }
 
 void vk_rt_push_emitter(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t vert_count,
                         const float tex_avg_rgb[3]) {
     if (!g_rt_ready || !tris || vert_count < 3u) return;
     RtFrame *rf = &g_rt_frames[frame_idx % VK_RT_MAX_FRAMES];
-    if (!rf->cam.valid || rf->light_count >= VK_RT_MAX_LIGHTS) return;
+    if (!rf->cam.valid) return;
 
     const float *m = rf->cam.rot;
     const float inv_ps = 1.0f / rf->cam.proj_scale;
@@ -993,28 +1204,41 @@ void vk_rt_push_emitter(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t ve
     const float tg = tex_avg_rgb ? tex_avg_rgb[1] : 1.0f;
     const float tb = tex_avg_rgb ? tex_avg_rgb[2] : 1.0f;
 
-    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
-    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
-    uint32_t valid_v = 0;
-    for (uint32_t i = 0; i < vert_count; i++) {
-        float rhw = tris[i].rhw;
-        if (rhw <= 1e-5f || rhw > 1e5f) continue;
-        float vz = 1.0f / rhw;
-        float vx = (tris[i].x - cx) * (vz * inv_ps);
-        float vy = (tris[i].y - cy) * (vz * inv_ps);
-        sx += m[0] * vx + m[1] * vy + m[2] * vz;
-        sy += m[3] * vx + m[4] * vy + m[5] * vz;
-        sz += m[6] * vx + m[7] * vy + m[8] * vz;
-        cr += tris[i].r * tr;
-        cg += tris[i].g * tg;
-        cb += tris[i].b * tb;
-        valid_v++;
+    /* Extract per triangle so batched particle draws don't average separate torches
+     * into a jumping midpoint, while nearby quads of one flame merge cleanly. */
+    uint32_t num_tris = vert_count / 3u;
+    for (uint32_t t = 0; t < num_tris; t++) {
+        const VkDk2Vertex *v0 = &tris[t * 3u + 0u];
+        const VkDk2Vertex *v1 = &tris[t * 3u + 1u];
+        const VkDk2Vertex *v2 = &tris[t * 3u + 2u];
+
+        if (v0->rhw <= 1e-5f || v1->rhw <= 1e-5f || v2->rhw <= 1e-5f) continue;
+        if (v0->rhw > 1e5f   || v1->rhw > 1e5f   || v2->rhw > 1e5f)   continue;
+        /* Skip 2D screen-space UI additive quads */
+        if (v0->z <= 0.001f && v1->z <= 0.001f && v2->z <= 0.001f) continue;
+        if (fabsf(v0->rhw - 1.0f) < 1e-4f &&
+            fabsf(v1->rhw - 1.0f) < 1e-4f &&
+            fabsf(v2->rhw - 1.0f) < 1e-4f) continue;
+
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+        const VkDk2Vertex *vv[3] = { v0, v1, v2 };
+        for (int k = 0; k < 3; k++) {
+            float vz = 1.0f / vv[k]->rhw;
+            float vx = (vv[k]->x - cx) * (vz * inv_ps);
+            float vy = (vv[k]->y - cy) * (vz * inv_ps);
+            sx += m[0] * vx + m[1] * vy + m[2] * vz;
+            sy += m[3] * vx + m[4] * vy + m[5] * vz;
+            sz += m[6] * vx + m[7] * vy + m[8] * vz;
+            cr += vv[k]->r * tr;
+            cg += vv[k]->g * tg;
+            cb += vv[k]->b * tb;
+        }
+        rt_add_raw_light(rf,
+                         sx * (1.0f / 3.0f), sy * (1.0f / 3.0f), sz * (1.0f / 3.0f),
+                         cr * (1.0f / 3.0f), cg * (1.0f / 3.0f), cb * (1.0f / 3.0f),
+                         0.14f, 2.2f, 0u);
     }
-    if (valid_v == 0u) return;
-    float inv_v = 1.0f / (float)valid_v;
-    rt_add_clustered_light(rf, sx * inv_v, sy * inv_v, sz * inv_v,
-                           cr * inv_v, cg * inv_v, cb * inv_v,
-                           0.22f, 2.2f);
 }
 
 void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t vert_count,
@@ -1035,6 +1259,8 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
     memcpy(&flags_f, &flags, sizeof(flags_f));
 
     uint32_t num_tris = vert_count / 3u;
+    bool have_last_lava = false;
+    float last_lx = 0.0f, last_ly = 0.0f, last_lz = 0.0f;
     for (uint32_t t = 0; t < num_tris && rf->tri_count < VK_RT_MAX_TRIS; t++) {
         const VkDk2Vertex *v0 = &tris[t * 3u + 0u];
         const VkDk2Vertex *v1 = &tris[t * 3u + 1u];
@@ -1089,18 +1315,25 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         md->col2[0] = v2->r * tr; md->col2[1] = v2->g * tg; md->col2[2] = v2->b * tb; md->col2[3] = tb;
 
         /* Also spawn clustered area lights slightly above emissive lava surfaces */
-        if (is_emissive && (t & 3u) == 0u && rf->light_count < VK_RT_MAX_LIGHTS) {
+        if (is_emissive) {
             float cx_w = (p[0][0] + p[1][0] + p[2][0]) * (1.0f / 3.0f);
             float cy_w = (p[0][1] + p[1][1] + p[2][1]) * (1.0f / 3.0f);
             float cz_w = (p[0][2] + p[1][2] + p[2][2]) * (1.0f / 3.0f);
             /* Offset slightly toward camera/normal so the light doesn't self-intersect the lava plane */
             float sign = (nx * cx_w + ny * cy_w + nz * cz_w > 0.0f) ? -1.0f : 1.0f;
-            rt_add_clustered_light(rf,
-                                   cx_w + nx * sign * 0.25f,
-                                   cy_w + ny * sign * 0.25f,
-                                   cz_w + nz * sign * 0.25f,
-                                   tr * 1.1f, tg * 0.85f, tb * 0.5f,
-                                   0.35f, 1.85f);
+            float lx = cx_w + nx * sign * 0.25f;
+            float ly = cy_w + ny * sign * 0.25f;
+            float lz = cz_w + nz * sign * 0.25f;
+            if (!have_last_lava ||
+                (lx - last_lx) * (lx - last_lx) +
+                (ly - last_ly) * (ly - last_ly) +
+                (lz - last_lz) * (lz - last_lz) > 0.35f * 0.35f) {
+                rt_add_raw_light(rf, lx, ly, lz,
+                                 tr * 1.1f, tg * 0.85f, tb * 0.5f,
+                                 0.30f, 1.85f, 1u);
+                last_lx = lx; last_ly = ly; last_lz = lz;
+                have_last_lava = true;
+            }
         }
     }
 }
@@ -1109,11 +1342,16 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     if (!g_rt_ready || !params) return false;
     RtFrame *rf = &g_rt_frames[frame_idx % VK_RT_MAX_FRAMES];
     g_last_tri_count = rf->tri_count;
-    g_last_light_cnt = rf->light_count;
     if (!rf->cam.valid || rf->tri_count == 0u) {
+        g_last_light_cnt = 0;
         g_has_prev_cam = false;
+        g_tracked_light_count = 0;
+        g_prev_time_sec = -1.0f;
         return false;
     }
+
+    rt_stabilize_lights(rf, params->time_sec);
+    g_last_light_cnt = rf->light_count;
 
     /* 1. Build per-frame BLAS */
     VkAccelerationStructureGeometryKHR blas_geom = {
@@ -1279,7 +1517,7 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     ubo->prev_r1[0]  = g_prev_cam.rot[3]; ubo->prev_r1[1]  = g_prev_cam.rot[4]; ubo->prev_r1[2]  = g_prev_cam.rot[5];
     ubo->prev_r1[3]  = g_prev_cam.cy;
     ubo->prev_r2[0]  = g_prev_cam.rot[6]; ubo->prev_r2[1]  = g_prev_cam.rot[7]; ubo->prev_r2[2]  = g_prev_cam.rot[8];
-    ubo->prev_r2[3]  = 0.16f; /* temporal EMA alpha (~6-10 effective accumulated frames) */
+    ubo->prev_r2[3]  = 0.12f; /* temporal EMA alpha (~8-12 effective accumulated frames) */
 
     ubo->vp_rect[0] = rf->vp_x0;
     ubo->vp_rect[1] = rf->vp_y0;

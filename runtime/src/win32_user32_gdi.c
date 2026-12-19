@@ -770,12 +770,34 @@ void win32_input_pump_listeners(CpuState *c) {
     s_in_input_pump = false;
 }
 
+void win32_destroy_sdl_window(void) {
+    if (g_sdl_window) {
+        SDL_DestroyWindow(g_sdl_window);
+        g_sdl_window = NULL;
+    }
+}
+
 void *win32_ensure_sdl_window(const char *title, int width, int height) {
     recomp_config_init();
     if (!g_sdl_window) {
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) == 0) {
             recomp_controller_init();
             bool use_vk = vk_renderer_is_enabled();
+            const char *win_title = (title && title[0]) ? title : "Dungeon Keeper II (dk2-recomp)";
+            int win_w = width > 0 ? width : 1024;
+            int win_h = height > 0 ? height : 768;
+
+            if (use_vk) {
+                g_sdl_window = SDL_CreateWindow(
+                    win_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                    win_w, win_h, SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+                if (!g_sdl_window) {
+                    fprintf(stderr, "[win32-ui] SDL_WINDOW_VULKAN failed (%s), falling back to OpenGL\n",
+                            SDL_GetError());
+                    vk_renderer_set_enabled(false);
+                    use_vk = false;
+                }
+            }
             if (!use_vk) {
                 SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
                 SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
@@ -786,23 +808,18 @@ void *win32_ensure_sdl_window(const char *title, int width, int height) {
                     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
                     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, req_msaa);
                 }
-            }
-            Uint32 wflags = (use_vk ? SDL_WINDOW_VULKAN : SDL_WINDOW_OPENGL) |
-                            SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
-            g_sdl_window = SDL_CreateWindow(
-                (title && title[0]) ? title : "Dungeon Keeper II (dk2-recomp)",
-                SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                width > 0 ? width : 1024, height > 0 ? height : 768,
-                wflags);
-            if (!g_sdl_window && !use_vk) {
-                /* Retry without MSAA if driver/visual rejected multisample buffers */
-                SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
-                SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+                Uint32 wflags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
                 g_sdl_window = SDL_CreateWindow(
-                    (title && title[0]) ? title : "Dungeon Keeper II (dk2-recomp)",
-                    SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                    width > 0 ? width : 1024, height > 0 ? height : 768,
-                    wflags);
+                    win_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                    win_w, win_h, wflags);
+                if (!g_sdl_window) {
+                    /* Retry without MSAA if driver/visual rejected multisample buffers */
+                    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+                    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+                    g_sdl_window = SDL_CreateWindow(
+                        win_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                        win_w, win_h, wflags);
+                }
             }
             if (g_sdl_window) {
                 const char *fs_env = getenv("DK2_FULLSCREEN");

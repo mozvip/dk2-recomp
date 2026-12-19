@@ -172,10 +172,17 @@ static bool ensure_gl_context(void) {
         SDL_Window *win = (SDL_Window *)win32_ensure_sdl_window("Dungeon Keeper II (dk2-recomp)",
                                                                 (int)g_fb_width, (int)g_fb_height);
         if (!win) return false;
-        if (!vk_renderer_init(win, g_fb_width, g_fb_height)) return false;
-        recomp_overlay_init_vulkan(win);
-        g_vk_ctx_ready = true;
-        return true;
+        if (vk_renderer_is_enabled()) {
+            if (vk_renderer_init(win, g_fb_width, g_fb_height)) {
+                recomp_overlay_init_vulkan(win);
+                g_vk_ctx_ready = true;
+                return true;
+            }
+            fprintf(stderr, "[win32-vk] Vulkan initialization failed, falling back to OpenGL\n");
+            vk_renderer_shutdown();
+            vk_renderer_set_enabled(false);
+            win32_destroy_sdl_window();
+        }
     }
     if (__builtin_expect(g_gl_ctx != NULL, 1)) return true;
     SDL_Window *win = (SDL_Window *)win32_ensure_sdl_window("Dungeon Keeper II (dk2-recomp)",
@@ -1489,7 +1496,8 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 if (d && (uint64_t)d + 1068 <= c->mem_size) {
                     memset(c->mem + d, 0, 1068);
                     snprintf((char *)(c->mem + d), 512, "dk2-recomp.dll");
-                    snprintf((char *)(c->mem + d + 512), 512, "dk2-recomp SDL2/OpenGL");
+                    snprintf((char *)(c->mem + d + 512), 512, "%s",
+                             vk_renderer_is_enabled() ? "dk2-recomp SDL2/Vulkan" : "dk2-recomp SDL2/OpenGL");
                     mem_w32(c, d + 1032, 0x10DEu); /* VendorId */
                     mem_w32(c, d + 1036, 0x0020u); /* DeviceId */
                 }

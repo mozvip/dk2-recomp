@@ -27,6 +27,7 @@ void win32_request_quit(void);
 
 /* Shared SDL2 window handle & input state */
 void *win32_ensure_sdl_window(const char *title, int width, int height);
+void  win32_destroy_sdl_window(void);
 void  win32_pump_sdl_events(void);
 void  win32_input_pump_listeners(CpuState *cpu);
 void  win32_input_copy_dik_state(uint8_t out_256[256]);

@@ -72,7 +72,7 @@ typedef struct VkImGuiInitInfo {
     const char      *api_version;
 } VkImGuiInitInfo;
 
-/* Renderer selection: false = OpenGL 2.x (default), true = Vulkan */
+/* Renderer selection: true = Vulkan (default), false = OpenGL 2.x */
 bool vk_renderer_is_enabled(void);
 void vk_renderer_set_enabled(bool enable);
 

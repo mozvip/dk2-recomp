@@ -123,7 +123,7 @@ void main() {
     }
     vec4 mean  = m1 / cnt;
     vec4 sigma = sqrt(max(m2 / cnt - mean * mean, vec4(0.0)));
-    prev_c = clamp(prev_c, mean - sigma * 1.65, mean + sigma * 1.65);
+    prev_c = clamp(prev_c, mean - sigma * 2.0, mean + sigma * 2.0);
 
     float alpha = clamp(ubo.prev_r2.w, 0.05, 1.0);
     vec4 blended = mix(prev_c, cur_c, alpha);

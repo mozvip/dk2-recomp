@@ -108,7 +108,7 @@ typedef struct {
     uint32_t        tex_stage_used;
 } VkFrameData;
 
-static bool             g_vk_enabled      = false;
+static bool             g_vk_enabled      = true;
 static bool             g_vk_ready        = false;
 static bool             g_rt_supported    = false;
 static VkDk2Camera      g_cur_cam         = {0};
