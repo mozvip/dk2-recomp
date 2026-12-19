@@ -1,8 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod checks;
 mod config;
 mod runner;
 
-use checks::{recomp_binary_name, ProjectStatus};
+use checks::{find_lifter_binary, recomp_binary_name, ProjectStatus};
 use config::{detect_game_dir, LauncherConfig, Renderer};
 use eframe::egui;
 use runner::{RunnerMsg, StepCmd, TaskRunner};
@@ -51,21 +53,32 @@ impl Dk2LauncherApp {
     fn build_lift_step(&self) -> Option<StepCmd> {
         let exe = self.status.exe_path.as_ref()?;
         let repo = PathBuf::from(&self.cfg.repo_dir);
-        Some(StepCmd {
-            label: "Lift DKII.EXE to C11".into(),
-            program: "cargo".into(),
-            args: vec![
-                "run".into(),
-                "--release".into(),
-                "--".into(),
-                "--input".into(),
-                exe.clone(),
-                "--out".into(),
-                repo.join("generated").to_string_lossy().into_owned(),
-            ],
-            cwd: repo.join("tools").join("dk2-lifter"),
-            env: vec![],
-        })
+        let out_dir = repo.join("generated").to_string_lossy().into_owned();
+        if let Some(lifter) = find_lifter_binary(&self.cfg.repo_dir) {
+            Some(StepCmd {
+                label: "Lift DKII.EXE to C11".into(),
+                program: lifter.to_string_lossy().into_owned(),
+                args: vec!["--input".into(), exe.clone(), "--out".into(), out_dir],
+                cwd: repo,
+                env: vec![],
+            })
+        } else {
+            Some(StepCmd {
+                label: "Lift DKII.EXE to C11".into(),
+                program: "cargo".into(),
+                args: vec![
+                    "run".into(),
+                    "--release".into(),
+                    "--".into(),
+                    "--input".into(),
+                    exe.clone(),
+                    "--out".into(),
+                    out_dir,
+                ],
+                cwd: repo.join("tools").join("dk2-lifter"),
+                env: vec![],
+            })
+        }
     }
 
     fn build_cmake_steps(&self) -> Vec<StepCmd> {
@@ -720,6 +733,8 @@ fn status_row(ui: &mut egui::Ui, ok: bool, label: &str, detail: &str) {
 }
 
 fn apply_dk2_style(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = egui::Color32::from_rgb(20, 17, 17);
     visuals.panel_fill = egui::Color32::from_rgb(22, 18, 18);
@@ -729,7 +744,7 @@ fn apply_dk2_style(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(128, 42, 28);
     visuals.selection.bg_fill = egui::Color32::from_rgb(140, 44, 28);
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(242, 178, 68));
-    ctx.set_visuals(visuals);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 }
 
 #[cfg(target_os = "windows")]

@@ -1,5 +1,5 @@
 use crate::config::{find_data_dir, find_dk2_exe, is_repo_root};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,38 @@ pub fn recomp_binary_name() -> &'static str {
     }
 }
 
+pub fn lifter_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "dk2-lifter.exe"
+    } else {
+        "dk2-lifter"
+    }
+}
+
+pub fn find_lifter_binary(repo_dir: &str) -> Option<PathBuf> {
+    let name = lifter_binary_name();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if !repo_dir.is_empty() {
+        let built = Path::new(repo_dir)
+            .join("tools")
+            .join("dk2-lifter")
+            .join("target")
+            .join("release")
+            .join(name);
+        if built.is_file() {
+            return Some(built);
+        }
+    }
+    None
+}
+
 impl ProjectStatus {
     pub fn refresh(repo_dir: &str, game_dir: &str) -> Self {
         let repo = Path::new(repo_dir);
@@ -48,7 +80,15 @@ impl ProjectStatus {
         let has_gcc = check_cmd("gcc", &["--version"]).is_some();
 
         let mut deps = Vec::new();
-        deps.push(tool_dep("cargo", "cargo", &["--version"]));
+        if let Some(lifter) = find_lifter_binary(repo_dir) {
+            deps.push(DepStatus {
+                name: "dk2-lifter",
+                ok: true,
+                detail: format!("prebuilt ({})", lifter.display()),
+            });
+        } else {
+            deps.push(tool_dep("cargo", "cargo", &["--version"]));
+        }
         deps.push(tool_dep("cmake", "cmake", &["--version"]));
         deps.push(tool_dep("ninja", "ninja", &["--version"]));
         deps.push(DepStatus {
