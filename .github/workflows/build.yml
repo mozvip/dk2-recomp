@@ -20,15 +20,15 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target_name: linux-x86_64
+            target_name: Linux-x64
             ext: ""
             archive_ext: tar.gz
           - os: windows-latest
-            target_name: windows-x86_64
+            target_name: Windows-x64
             ext: ".exe"
             archive_ext: zip
           - os: macos-latest
-            target_name: macos-arm64
+            target_name: macOS-arm64
             ext: ""
             archive_ext: tar.gz
 
@@ -78,28 +78,38 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          STAGE="dk2-recomp-tools-${{ matrix.target_name }}"
+          STAGE="dk2-recomp-${{ matrix.target_name }}"
           mkdir -p "$STAGE"
           cp "tools/dk2-lifter/target/release/dk2-lifter" "$STAGE/"
           cp "tools/dk2-launcher/target/release/dk2-launcher" "$STAGE/"
+          cp "recomplauncher.json" "$STAGE/"
+          cp "CMakeLists.txt" "$STAGE/"
+          cp "README.md" "$STAGE/"
+          cp -r "runtime" "$STAGE/"
+          cp -r "third_party" "$STAGE/"
           chmod +x "$STAGE/dk2-lifter" "$STAGE/dk2-launcher"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          tar -czf "${STAGE}.tar.gz" -C "$STAGE" .
 
       - name: Package binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $stage = "dk2-recomp-tools-${{ matrix.target_name }}"
+          $stage = "dk2-recomp-${{ matrix.target_name }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "tools/dk2-lifter/target/release/dk2-lifter.exe" "$stage/"
           Copy-Item "tools/dk2-launcher/target/release/dk2-launcher.exe" "$stage/"
+          Copy-Item "recomplauncher.json" "$stage/"
+          Copy-Item "CMakeLists.txt" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item -Recurse "runtime" "$stage/"
+          Copy-Item -Recurse "third_party" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dk2-recomp-tools-${{ matrix.target_name }}
-          path: dk2-recomp-tools-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+          name: dk2-recomp-${{ matrix.target_name }}
+          path: dk2-recomp-${{ matrix.target_name }}.${{ matrix.archive_ext }}
 
   verify-shaders:
     name: Verify Vulkan Shaders (Linux)

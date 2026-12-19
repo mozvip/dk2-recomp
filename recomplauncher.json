@@ -1,0 +1,139 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Dungeon Keeper 2 Recomp",
+  "repo": "mozvip/dk2-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Dungeon Keeper 2 folder (containing DKII.EXE and Data/)",
+      "help": "Pick your Steam, GOG, or retail Dungeon Keeper 2 installation folder.",
+      "role": "game",
+      "formats": [
+        { "type": "folder" }
+      ],
+      "check": {
+        "file": "DKII.EXE"
+      }
+    }
+  ],
+  "prepare": {
+    "program": ["dk2-launcher.exe", "dk2-launcher"],
+    "args": ["--prepare={input:game}"],
+    "label": "Lift DKII.EXE & compile native binary"
+  },
+  "start": {
+    "program": ["dk2-launcher.exe", "dk2-launcher"],
+    "args": ["--play={input:game}"]
+  },
+  "settings": [
+    {
+      "id": "renderer",
+      "label": "Graphics backend",
+      "in": "args",
+      "group": "Video",
+      "help": "Vulkan enables SSAO, HDR Bloom, PBR materials, animated water, and optional Ray/Path Tracing.",
+      "choices": [
+        { "label": "Vulkan (recommended)", "args": ["--vulkan"] },
+        { "label": "OpenGL (classic)", "args": ["--opengl"] }
+      ]
+    },
+    {
+      "id": "window",
+      "label": "Display mode",
+      "in": "args",
+      "group": "Video",
+      "choices": [
+        { "label": "Fullscreen", "args": ["--fullscreen"] },
+        { "label": "Windowed", "args": ["--windowed"] }
+      ]
+    },
+    {
+      "id": "enhancements",
+      "label": "Visual enhancements",
+      "in": "args",
+      "group": "Enhancements",
+      "help": "Master toggle (can also be toggled in-game with F9).",
+      "choices": [
+        { "label": "On", "args": ["--enhancements"] },
+        { "label": "Off (vanilla look)", "args": ["--no-enhancements"] }
+      ]
+    },
+    {
+      "id": "ray_tracing",
+      "label": "Hardware Ray Tracing",
+      "in": "args",
+      "group": "Enhancements",
+      "help": "Vulkan Ray-Query shadows, reflections, and AO (requires RT-capable GPU).",
+      "choices": [
+        { "label": "On", "args": ["--rt"] },
+        { "label": "Off", "args": ["--no-rt"] }
+      ]
+    },
+    {
+      "id": "path_tracing",
+      "label": "Full Path Tracing",
+      "in": "args",
+      "group": "Enhancements",
+      "help": "Multi-bounce path traced lighting with SVGF temporal denoiser (requires RT-capable GPU).",
+      "choices": [
+        { "label": "Off", "args": ["--no-pt"] },
+        { "label": "On", "args": ["--pt"] }
+      ]
+    },
+    {
+      "id": "ssao",
+      "label": "SSAO",
+      "in": "args",
+      "group": "Enhancements",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "args": ["--ssao"] },
+        { "label": "Off", "args": ["--no-ssao"] }
+      ]
+    },
+    {
+      "id": "bloom",
+      "label": "HDR Bloom",
+      "in": "args",
+      "group": "Enhancements",
+      "advanced": true,
+      "choices": [
+        { "label": "On", "args": ["--bloom"] },
+        { "label": "Off", "args": ["--no-bloom"] }
+      ]
+    },
+    {
+      "id": "movies",
+      "label": "Intro movies",
+      "in": "args",
+      "group": "Gameplay",
+      "choices": [
+        { "label": "Play", "args": [] },
+        { "label": "Skip", "args": ["--nomovies"] }
+      ]
+    },
+    {
+      "id": "menu",
+      "label": "Main menu style",
+      "in": "args",
+      "group": "Gameplay",
+      "advanced": true,
+      "choices": [
+        { "label": "3D animated menu", "args": [] },
+        { "label": "2D static fallback", "args": ["--fe2d"] }
+      ]
+    },
+    {
+      "id": "fps_hud",
+      "label": "FPS counter",
+      "in": "args",
+      "group": "Gameplay",
+      "advanced": true,
+      "choices": [
+        { "label": "Hidden", "args": [] },
+        { "label": "Show", "args": ["--fps-hud"] }
+      ]
+    }
+  ]
+}

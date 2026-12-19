@@ -107,9 +107,10 @@ target_include_directories(imgui PUBLIC
     ${Vulkan_INCLUDE_DIRS}
 )
 
-file(GLOB GENERATED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generated/*.c")
+set(DK2_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated" CACHE PATH "Directory containing lifted C sources")
+file(GLOB GENERATED_SOURCES CONFIGURE_DEPENDS "${DK2_GENERATED_DIR}/*.c")
 if(NOT GENERATED_SOURCES)
-    message(FATAL_ERROR "No lifted C sources found in generated/. Run tools/dk2-lifter first.")
+    message(FATAL_ERROR "No lifted C sources found in ${DK2_GENERATED_DIR}. Run tools/dk2-lifter first.")
 endif()
 
 add_executable(dk2_recomp
@@ -141,7 +142,7 @@ add_executable(dk2_recomp
 
 target_include_directories(dk2_recomp PRIVATE
     runtime/include
-    generated
+    "${DK2_GENERATED_DIR}"
     "${CMAKE_BINARY_DIR}/generated_shaders"
     ${SDL2_INCLUDE_DIRS}
     ${OPENGL_INCLUDE_DIR}

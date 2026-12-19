@@ -78,6 +78,11 @@ impl Default for LauncherConfig {
 
 impl LauncherConfig {
     pub fn config_path() -> PathBuf {
+        if let Ok(rl_data) = std::env::var("RECOMPLAUNCHER_DATA") {
+            if !rl_data.is_empty() {
+                return PathBuf::from(rl_data).join("launcher.json");
+            }
+        }
         #[cfg(target_os = "windows")]
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.is_empty() {
@@ -164,7 +169,7 @@ fn b(v: bool) -> String {
 }
 
 pub fn is_repo_root(p: &Path) -> bool {
-    p.join("CMakeLists.txt").is_file() && p.join("tools").join("dk2-lifter").is_dir()
+    p.join("CMakeLists.txt").is_file() && p.join("runtime").is_dir()
 }
 
 pub fn detect_repo_root() -> Option<PathBuf> {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod checks;
+mod cli;
 mod config;
 mod runner;
 
@@ -776,6 +777,10 @@ fn prepend_msys2_path() {
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     prepend_msys2_path();
+
+    if let Some(code) = cli::maybe_run_cli() {
+        std::process::exit(code);
+    }
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
