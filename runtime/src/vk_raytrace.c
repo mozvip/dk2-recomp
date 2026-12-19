@@ -56,6 +56,7 @@ typedef struct {
     float    cam_r0[4];
     float    cam_r1[4];
     float    cam_r2[4];
+    float    cam_pos[4];
     float    vp_rect[4];
     float    fb_and_rt[4];
     float    params0[4];
@@ -1278,15 +1279,27 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
                           v1->a > 0.62f && v1->a < 0.78f &&
                           v2->a > 0.62f && v2->a < 0.78f)) continue;
 
-        float p[3][3];
+        float p[3][3], vp[3][3];
         const VkDk2Vertex *vv[3] = { v0, v1, v2 };
         for (int k = 0; k < 3; k++) {
             float vz = 1.0f / vv[k]->rhw;
             float vx = (vv[k]->x - cx) * (vz * inv_ps);
             float vy = (vv[k]->y - cy) * (vz * inv_ps);
+            vp[k][0] = vx; vp[k][1] = vy; vp[k][2] = vz;
             p[k][0] = m[0] * vx + m[1] * vy + m[2] * vz;
             p[k][1] = m[3] * vx + m[4] * vy + m[5] * vz;
             p[k][2] = m[6] * vx + m[7] * vy + m[8] * vz;
+        }
+
+        if (is_water) {
+            /* Reject camera-facing translucent billboards (constant view Z) from RT water */
+            float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
+            float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
+            float nvx = ve1y * ve2z - ve1z * ve2y;
+            float nvy = ve1z * ve2x - ve1x * ve2z;
+            float nvz = ve1x * ve2y - ve1y * ve2x;
+            float nvlen2 = nvx * nvx + nvy * nvy + nvz * nvz;
+            if (nvlen2 < 1e-12f || nvz * nvz > (0.985f * 0.985f) * nvlen2) continue;
         }
 
         float e1x = p[1][0] - p[0][0], e1y = p[1][1] - p[0][1], e1z = p[1][2] - p[0][2];
@@ -1298,6 +1311,20 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         if (nlen2 < 1e-12f) continue;
         float inv_n = 1.0f / sqrtf(nlen2);
         nx *= inv_n; ny *= inv_n; nz *= inv_n;
+
+        /* Only accept horizontal water planes and snap their normal to exact cardinal world-up */
+        if (is_water) {
+            float ax = fabsf(nx), ay = fabsf(ny), az = fabsf(nz);
+            if (ay >= ax && ay >= az && ay > 0.80f) {
+                nx = 0.0f; ny = (ny >= 0.0f) ? 1.0f : -1.0f; nz = 0.0f;
+            } else if (az >= ax && az >= ay && az > 0.80f) {
+                nx = 0.0f; ny = 0.0f; nz = (nz >= 0.0f) ? 1.0f : -1.0f;
+            } else if (ax > 0.80f) {
+                nx = (nx >= 0.0f) ? 1.0f : -1.0f; ny = 0.0f; nz = 0.0f;
+            } else {
+                continue;
+            }
+        }
 
         uint32_t idx = rf->tri_count++;
         float *pdst = rf->pos_mapped + (size_t)idx * 9u;
@@ -1456,6 +1483,8 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     pc.cam_r1[3] = rf->cam.cx;
     pc.cam_r2[0] = rf->cam.rot[6]; pc.cam_r2[1] = rf->cam.rot[7]; pc.cam_r2[2] = rf->cam.rot[8];
     pc.cam_r2[3] = rf->cam.cy;
+    pc.cam_pos[0] = rf->cam.pos[0]; pc.cam_pos[1] = rf->cam.pos[1]; pc.cam_pos[2] = rf->cam.pos[2];
+    pc.cam_pos[3] = 0.0f;
     pc.vp_rect[0] = rf->vp_x0;
     pc.vp_rect[1] = rf->vp_y0;
     pc.vp_rect[2] = rf->vp_w;

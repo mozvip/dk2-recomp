@@ -6,7 +6,9 @@ mod config;
 mod runner;
 
 use checks::{find_lifter_binary, recomp_binary_name, ProjectStatus};
-use config::{detect_game_dir, LauncherConfig, Renderer};
+use config::{
+    detect_game_dir, detect_repo_root, is_repo_root, LauncherConfig, Renderer, RESOLUTION_PRESETS,
+};
 use eframe::egui;
 use runner::{RunnerMsg, StepCmd, TaskRunner};
 use std::path::PathBuf;
@@ -48,6 +50,11 @@ impl Dk2LauncherApp {
     }
 
     fn refresh_status(&mut self) {
+        if !is_repo_root(std::path::Path::new(&self.cfg.repo_dir)) {
+            if let Some(root) = detect_repo_root() {
+                self.cfg.repo_dir = root.to_string_lossy().into_owned();
+            }
+        }
         self.status = ProjectStatus::refresh(&self.cfg.repo_dir, &self.cfg.game_dir);
     }
 
@@ -274,37 +281,26 @@ impl Dk2LauncherApp {
     fn ui_play_tab(&mut self, ui: &mut egui::Ui) {
         let busy = self.runner.is_running();
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        full_width_group(ui, |ui| {
             ui.label(
-                egui::RichText::new("1. Paths")
-                    .strong()
-                    .color(egui::Color32::from_rgb(242, 178, 68)),
+                egui::RichText::new(if self.status.repo_ok {
+                    "1. Game Folder"
+                } else {
+                    "1. Paths"
+                })
+                .strong()
+                .color(egui::Color32::from_rgb(242, 178, 68)),
             );
             ui.add_space(4.0);
 
-            egui::Grid::new("paths_grid")
-                .num_columns(4)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("DK2 Game Folder:");
-                    let r1 = ui.add_sized(
-                        [370.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.cfg.game_dir)
-                            .hint_text("/path/to/Dungeon Keeper 2 (containing DKII.EXE and Data/)"),
-                    );
-                    if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Select Dungeon Keeper 2 Installation Folder")
-                            .pick_folder()
-                        {
-                            self.cfg.game_dir = dir.to_string_lossy().into_owned();
-                            self.cfg.save();
-                            self.refresh_status();
-                        }
-                    }
+            ui.horizontal(|ui| {
+                ui.label("DK2 Game Folder:");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(!busy, egui::Button::new("Auto-Detect"))
-                        .on_hover_text("Scan Steam libraries (libraryfolders.vdf), GOG, Heroic, and Wine")
+                        .on_hover_text(
+                            "Scan Steam libraries (libraryfolders.vdf), GOG, Heroic, and Wine",
+                        )
                         .clicked()
                     {
                         if let Some(dir) = detect_game_dir() {
@@ -318,42 +314,68 @@ impl Dk2LauncherApp {
                         } else {
                             self.last_banner = Some((
                                 false,
-                                "Could not auto-detect Dungeon Keeper 2 in Steam/GOG libraries.".into(),
+                                "Could not auto-detect Dungeon Keeper 2 in Steam/GOG libraries."
+                                    .into(),
                             ));
                         }
                     }
-                    if r1.changed() {
-                        self.cfg.save();
-                        self.refresh_status();
-                    }
-                    ui.end_row();
-
-                    ui.label("dk2-recomp Repo:");
-                    let r2 = ui.add_sized(
-                        [370.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.cfg.repo_dir),
-                    );
                     if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Select dk2-recomp Repository Folder")
+                            .set_title("Select Dungeon Keeper 2 Installation Folder")
                             .pick_folder()
                         {
-                            self.cfg.repo_dir = dir.to_string_lossy().into_owned();
+                            self.cfg.game_dir = dir.to_string_lossy().into_owned();
                             self.cfg.save();
                             self.refresh_status();
                         }
                     }
-                    if r2.changed() {
+                    let w = ui.available_width().max(120.0);
+                    let r1 = ui.add_sized(
+                        [w, 24.0],
+                        egui::TextEdit::singleline(&mut self.cfg.game_dir).hint_text(
+                            "/path/to/Dungeon Keeper 2 (containing DKII.EXE and Data/)",
+                        ),
+                    );
+                    if r1.changed() {
                         self.cfg.save();
                         self.refresh_status();
                     }
-                    ui.end_row();
                 });
+            });
+
+            if !self.status.repo_ok {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("dk2-recomp Folder:");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Browse...")).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("Select dk2-recomp Folder")
+                                .pick_folder()
+                            {
+                                self.cfg.repo_dir = dir.to_string_lossy().into_owned();
+                                self.cfg.save();
+                                self.refresh_status();
+                            }
+                        }
+                        let w = ui.available_width().max(120.0);
+                        let r2 = ui.add_sized(
+                            [w, 24.0],
+                            egui::TextEdit::singleline(&mut self.cfg.repo_dir)
+                                .hint_text("Folder containing CMakeLists.txt and runtime/"),
+                        );
+                        if r2.changed() {
+                            self.cfg.save();
+                            self.refresh_status();
+                        }
+                    });
+                });
+            }
         });
 
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        full_width_group(ui, |ui| {
             ui.label(
                 egui::RichText::new("2. Status Checklist")
                     .strong()
@@ -361,16 +383,14 @@ impl Dk2LauncherApp {
             );
             ui.add_space(4.0);
 
-            status_row(
-                ui,
-                self.status.repo_ok,
-                "dk2-recomp repository",
-                if self.status.repo_ok {
-                    "CMakeLists.txt & tools/dk2-lifter found"
-                } else {
-                    "Invalid repository folder"
-                },
-            );
+            if !self.status.repo_ok {
+                status_row(
+                    ui,
+                    false,
+                    "dk2-recomp runtime files",
+                    "Not found next to launcher — select folder containing CMakeLists.txt & runtime/",
+                );
+            }
             status_row(
                 ui,
                 self.status.exe_path.is_some(),
@@ -428,7 +448,7 @@ impl Dk2LauncherApp {
         ui.add_space(10.0);
 
         /* Primary Action Bar */
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        full_width_group(ui, |ui| {
             ui.label(
                 egui::RichText::new("3. Build & Launch")
                     .strong()
@@ -515,128 +535,202 @@ impl Dk2LauncherApp {
                     self.cfg.save();
                 }
             });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let mut changed = false;
+                ui.label("Resolution:");
+                changed |= resolution_combo(
+                    ui,
+                    "play_res_combo",
+                    &mut self.cfg.res_width,
+                    &mut self.cfg.res_height,
+                    210.0,
+                );
+                ui.separator();
+                changed |= ui
+                    .checkbox(&mut self.cfg.fullscreen, "Borderless Fullscreen")
+                    .changed();
+                if changed {
+                    self.cfg.save();
+                }
+            });
         });
     }
 
     fn ui_options_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Display & Startup")
-                        .strong()
-                        .color(egui::Color32::from_rgb(242, 178, 68)),
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Renderer:");
-                    changed |= ui
-                        .radio_value(&mut self.cfg.renderer, Renderer::Vulkan, "Vulkan (Recommended)")
-                        .changed();
-                    changed |= ui
-                        .radio_value(&mut self.cfg.renderer, Renderer::OpenGL, "OpenGL")
-                        .changed();
-                });
-                changed |= ui.checkbox(&mut self.cfg.fullscreen, "Borderless Fullscreen (F11 toggles live)").changed();
-                changed |= ui.checkbox(&mut self.cfg.skip_movies, "Skip Intro & Briefing Movies (-nomovies)").changed();
-                changed |= ui.checkbox(&mut self.cfg.force_2d_menu, "Force 2D Static Main Menu (DK2_FE2D)").changed();
-                changed |= ui.checkbox(&mut self.cfg.show_fps_hud, "Show Compact FPS HUD").changed();
-                changed |= ui.checkbox(&mut self.cfg.no_audio, "Disable Audio (DK2_NO_AUDIO)").changed();
-                ui.horizontal(|ui| {
-                    ui.label("FPS Limit (0 = unlimited):");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.cfg.fps_limit, 0..=240).suffix(" FPS"))
-                        .changed();
-                });
-            });
-
-            ui.add_space(8.0);
-
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Graphics, PBR & Path Tracing")
-                        .strong()
-                        .color(egui::Color32::from_rgb(242, 178, 68)),
-                );
-                changed |= ui
-                    .checkbox(
-                        &mut self.cfg.enhancements_enabled,
-                        "Enable All Graphical Enhancements (F9 live toggle)",
-                    )
-                    .changed();
-
-                ui.add_enabled_ui(self.cfg.enhancements_enabled, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                full_width_group(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Display & Startup")
+                            .strong()
+                            .color(egui::Color32::from_rgb(242, 178, 68)),
+                    );
                     ui.horizontal(|ui| {
-                        ui.label("MSAA:");
-                        for m in [1u32, 2, 4, 8] {
-                            changed |= ui
-                                .radio_value(&mut self.cfg.msaa, m, format!("{m}×"))
-                                .changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Anisotropic Filtering:");
+                        ui.label("Renderer:");
                         changed |= ui
-                            .add(egui::Slider::new(&mut self.cfg.aniso, 1..=16).suffix("×"))
+                            .radio_value(&mut self.cfg.renderer, Renderer::Vulkan, "Vulkan (Recommended)")
+                            .changed();
+                        changed |= ui
+                            .radio_value(&mut self.cfg.renderer, Renderer::OpenGL, "OpenGL")
                             .changed();
                     });
-                    if self.cfg.renderer == Renderer::Vulkan {
-                        changed |= ui.checkbox(&mut self.cfg.ssao, "Ambient Occlusion (SSAO)").changed();
-                        changed |= ui.checkbox(&mut self.cfg.bloom, "HDR Bloom (Torches / Lava / Spells)").changed();
-                        changed |= ui
-                            .checkbox(&mut self.cfg.ray_tracing, "Hardware Ray Tracing (BVH + Ray Query)")
-                            .changed();
-                        ui.add_enabled_ui(self.cfg.ray_tracing, |ui| {
-                            ui.indent("pt_ind", |ui| {
-                                changed |= ui
-                                    .checkbox(
-                                        &mut self.cfg.path_tracing,
-                                        "Full Path Tracing Mode (Multi-Bounce + Soft Shadows + SVGF)",
-                                    )
-                                    .changed();
-                            });
-                        });
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Switch Renderer to Vulkan to configure SSAO, Bloom & Path Tracing.")
-                                .weak(),
+                    ui.horizontal(|ui| {
+                        ui.label("Resolution:");
+                        changed |= resolution_combo(
+                            ui,
+                            "options_res_combo",
+                            &mut self.cfg.res_width,
+                            &mut self.cfg.res_height,
+                            220.0,
                         );
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("HD Textures & Build Settings")
-                        .strong()
-                        .color(egui::Color32::from_rgb(242, 178, 68)),
-                );
-                changed |= ui
-                    .checkbox(&mut self.cfg.replace_textures, "Enable HD Texture Replacements")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.cfg.dump_textures, "Dump 3D Textures to PNG (for upscaling)")
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label("Custom Textures Dir (optional):");
+                        ui.add_space(6.0);
+                        ui.label("Custom:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.cfg.res_width)
+                                    .range(640..=3840)
+                                    .speed(8),
+                            )
+                            .changed();
+                        ui.label("×");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.cfg.res_height)
+                                    .range(480..=2160)
+                                    .speed(8),
+                            )
+                            .changed();
+                    });
                     changed |= ui
-                        .add_sized(
-                            [300.0, 22.0],
-                            egui::TextEdit::singleline(&mut self.cfg.custom_tex_dir)
-                                .hint_text("./textures (default)"),
+                        .checkbox(&mut self.cfg.fullscreen, "Borderless Fullscreen (F11 toggles live)")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.cfg.skip_movies, "Skip Intro & Briefing Movies (-nomovies)")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.cfg.force_2d_menu, "Force 2D Static Main Menu (DK2_FE2D)")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.cfg.show_fps_hud, "Show Compact FPS HUD")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.cfg.no_audio, "Disable Audio (DK2_NO_AUDIO)")
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("FPS Limit (0 = unlimited):");
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.cfg.fps_limit, 0..=240).suffix(" FPS"))
+                            .changed();
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                full_width_group(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Graphics, PBR & Path Tracing")
+                            .strong()
+                            .color(egui::Color32::from_rgb(242, 178, 68)),
+                    );
+                    changed |= ui
+                        .checkbox(
+                            &mut self.cfg.enhancements_enabled,
+                            "Enable All Graphical Enhancements (F9 live toggle)",
                         )
                         .changed();
+
+                    ui.add_enabled_ui(self.cfg.enhancements_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("MSAA:");
+                            for m in [1u32, 2, 4, 8] {
+                                changed |= ui
+                                    .radio_value(&mut self.cfg.msaa, m, format!("{m}×"))
+                                    .changed();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Anisotropic Filtering:");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.cfg.aniso, 1..=16).suffix("×"))
+                                .changed();
+                        });
+                        if self.cfg.renderer == Renderer::Vulkan {
+                            changed |= ui
+                                .checkbox(&mut self.cfg.ssao, "Ambient Occlusion (SSAO)")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.cfg.bloom, "HDR Bloom (Torches / Lava / Spells)")
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.cfg.ray_tracing,
+                                    "Hardware Ray Tracing (BVH + Ray Query)",
+                                )
+                                .changed();
+                            ui.add_enabled_ui(self.cfg.ray_tracing, |ui| {
+                                ui.indent("pt_ind", |ui| {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.cfg.path_tracing,
+                                            "Full Path Tracing Mode (Multi-Bounce + Soft Shadows + SVGF)",
+                                        )
+                                        .changed();
+                                });
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Switch Renderer to Vulkan to configure SSAO, Bloom & Path Tracing.",
+                                )
+                                .weak(),
+                            );
+                        }
+                    });
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Compiler:");
-                    changed |= ui.radio_value(&mut self.cfg.use_clang, true, "Clang (recommended)").changed();
-                    changed |= ui.radio_value(&mut self.cfg.use_clang, false, "GCC").changed();
+
+                ui.add_space(8.0);
+
+                full_width_group(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("HD Textures & Build Settings")
+                            .strong()
+                            .color(egui::Color32::from_rgb(242, 178, 68)),
+                    );
+                    changed |= ui
+                        .checkbox(&mut self.cfg.replace_textures, "Enable HD Texture Replacements")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.cfg.dump_textures,
+                            "Dump 3D Textures to PNG (for upscaling)",
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Custom Textures Dir (optional):");
+                        let w = ui.available_width().max(140.0);
+                        changed |= ui
+                            .add_sized(
+                                [w, 22.0],
+                                egui::TextEdit::singleline(&mut self.cfg.custom_tex_dir)
+                                    .hint_text("./textures (default)"),
+                            )
+                            .changed();
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Compiler:");
+                        changed |= ui
+                            .radio_value(&mut self.cfg.use_clang, true, "Clang (recommended)")
+                            .changed();
+                        changed |= ui.radio_value(&mut self.cfg.use_clang, false, "GCC").changed();
+                    });
                 });
             });
-        });
 
         if changed {
             self.cfg.save();
@@ -658,6 +752,7 @@ impl Dk2LauncherApp {
         egui::Frame::canvas(ui.style())
             .fill(egui::Color32::from_rgb(14, 12, 12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(self.auto_scroll)
                     .auto_shrink([false, false])
@@ -713,6 +808,52 @@ impl eframe::App for Dk2LauncherApp {
             }
         });
     }
+}
+
+fn full_width_group<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    })
+}
+
+fn resolution_label(w: u32, h: u32) -> String {
+    if let Some((_, _, label)) = RESOLUTION_PRESETS
+        .iter()
+        .find(|&&(pw, ph, _)| pw == w && ph == h)
+    {
+        (*label).to_string()
+    } else {
+        format!("{w}×{h} (Custom)")
+    }
+}
+
+fn resolution_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    res_width: &mut u32,
+    res_height: &mut u32,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    let selected = resolution_label(*res_width, *res_height);
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for &(pw, ph, label) in RESOLUTION_PRESETS {
+                let is_sel = *res_width == pw && *res_height == ph;
+                if ui.selectable_label(is_sel, label).clicked() {
+                    *res_width = pw;
+                    *res_height = ph;
+                    changed = true;
+                }
+            }
+        });
+    changed
 }
 
 fn status_row(ui: &mut egui::Ui, ok: bool, label: &str, detail: &str) {

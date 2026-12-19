@@ -16,6 +16,7 @@ layout(push_constant) uniform PC {
     uvec4 state_bits;
     vec4  pbr_params;   // x=bump_strength, y=spec_strength, z=has_normal, w=fb_aspect
     vec4  water_params; // x=water_strength, y=time_sec
+    vec4  water_up;     // xyz=flat water plane normal in v_vpos space, w=1 if valid
 } pc;
 
 void main() {

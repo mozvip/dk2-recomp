@@ -17,6 +17,7 @@ layout(push_constant) uniform PC {
     uvec4 state_bits;
     vec4  pbr_params;   // x=bump_strength, y=spec_strength, z=has_normal, w=fb_aspect
     vec4  water_params; // x=water_strength, y=time_sec
+    vec4  water_up;     // xyz=flat water plane normal in v_vpos space, w=1 if valid
 } pc;
 
 vec3 pick_rgb(uint arg, vec4 tex) {
@@ -210,14 +211,14 @@ void main() {
      * v_col.a ~ 0.70, opaque non-black texels — excludes black creature shadows & UI). */
     if (use_tex && pc.water_params.x > 0.001 &&
         v_col.a > 0.62 && v_col.a < 0.78 &&
-        tex_cached.a > 0.15 &&
+        tex_cached.a > 0.85 &&
         max(tex_cached.r, max(tex_cached.g, tex_cached.b)) > 0.04) {
         vec3 dp1  = dFdx(v_vpos);
         vec3 dp2  = dFdy(v_vpos);
         vec3 Nraw = cross(dp1, dp2);
         float nlen2 = dot(Nraw, Nraw);
-        if (nlen2 > 1e-12) {
-            vec3 N = Nraw * inversesqrt(nlen2);
+        if (nlen2 > 1e-12 || pc.water_up.w > 0.5) {
+            vec3 N = (pc.water_up.w > 0.5) ? normalize(pc.water_up.xyz) : (Nraw * inversesqrt(nlen2));
             vec3 V = normalize(-v_vpos);
             if (dot(N, V) < 0.0) N = -N;
 

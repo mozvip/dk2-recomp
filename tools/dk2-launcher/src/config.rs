@@ -8,6 +8,24 @@ pub enum Renderer {
     OpenGL,
 }
 
+pub const RESOLUTION_PRESETS: &[(u32, u32, &str)] = &[
+    (640, 480, "640×480 (4:3)"),
+    (800, 600, "800×600 (4:3)"),
+    (1024, 768, "1024×768 (4:3 — Default)"),
+    (1280, 720, "1280×720 (16:9 — 720p)"),
+    (1280, 800, "1280×800 (16:10)"),
+    (1280, 1024, "1280×1024 (5:4)"),
+    (1366, 768, "1366×768 (16:9)"),
+    (1600, 900, "1600×900 (16:9)"),
+    (1600, 1200, "1600×1200 (4:3)"),
+    (1920, 1080, "1920×1080 (16:9 — 1080p)"),
+    (1920, 1200, "1920×1200 (16:10)"),
+    (2560, 1080, "2560×1080 (21:9)"),
+    (2560, 1440, "2560×1440 (16:9 — 1440p)"),
+    (3440, 1440, "3440×1440 (21:9 — Ultrawide)"),
+    (3840, 2160, "3840×2160 (16:9 — 4K)"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -16,6 +34,8 @@ pub struct LauncherConfig {
     pub renderer: Renderer,
 
     /* Display & Startup */
+    pub res_width: u32,
+    pub res_height: u32,
     pub fullscreen: bool,
     pub skip_movies: bool,
     pub force_2d_menu: bool,
@@ -54,6 +74,8 @@ impl Default for LauncherConfig {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             renderer: Renderer::Vulkan,
+            res_width: 1024,
+            res_height: 768,
             fullscreen: false,
             skip_movies: false,
             force_2d_menu: false,
@@ -107,16 +129,18 @@ impl LauncherConfig {
         let path = Self::config_path();
         if let Ok(data) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&data) {
-                if cfg.repo_dir.is_empty() || !is_repo_root(Path::new(&cfg.repo_dir)) {
-                    if let Some(root) = detect_repo_root() {
-                        cfg.repo_dir = root.to_string_lossy().into_owned();
-                    }
+                if let Some(root) = detect_repo_root() {
+                    cfg.repo_dir = root.to_string_lossy().into_owned();
+                } else if !is_repo_root(Path::new(&cfg.repo_dir)) {
+                    cfg.repo_dir.clear();
                 }
                 if cfg.game_dir.is_empty() || find_dk2_exe(Path::new(&cfg.game_dir)).is_none() {
                     if let Some(gd) = detect_game_dir() {
                         cfg.game_dir = gd.to_string_lossy().into_owned();
                     }
                 }
+                cfg.res_width = cfg.res_width.clamp(640, 3840);
+                cfg.res_height = cfg.res_height.clamp(480, 2160);
                 return cfg;
             }
         }
@@ -142,6 +166,9 @@ impl LauncherConfig {
                 Renderer::OpenGL => "opengl".into(),
             },
         ));
+        let rw = self.res_width.clamp(640, 3840);
+        let rh = self.res_height.clamp(480, 2160);
+        env.push(("DK2_RES".into(), format!("{rw}x{rh}")));
         env.push(("DK2_FULLSCREEN".into(), b(self.fullscreen)));
         env.push(("DK2_NOMOVIES".into(), b(self.skip_movies)));
         env.push(("DK2_FE2D".into(), b(self.force_2d_menu)));
@@ -169,19 +196,23 @@ fn b(v: bool) -> String {
 }
 
 pub fn is_repo_root(p: &Path) -> bool {
-    p.join("CMakeLists.txt").is_file() && p.join("runtime").is_dir()
+    p.join("CMakeLists.txt").is_file()
+        && p.join("runtime").join("shaders").join("dk2.vert").is_file()
 }
 
 pub fn detect_repo_root() -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            if is_repo_root(ancestor) {
-                return Some(ancestor.to_path_buf());
+    if let Ok(exe) = std::env::current_exe() {
+        let canon = fs::canonicalize(&exe).ok();
+        for start in std::iter::once(exe).chain(canon) {
+            for ancestor in start.ancestors() {
+                if is_repo_root(ancestor) {
+                    return Some(ancestor.to_path_buf());
+                }
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
             if is_repo_root(ancestor) {
                 return Some(ancestor.to_path_buf());
             }

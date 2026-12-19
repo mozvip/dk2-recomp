@@ -66,6 +66,7 @@ typedef struct {
     uint32_t state_bits[4];
     float    pbr_params[4];   /* x=bump, y=spec, z=has_nrm, w=fb_aspect */
     float    water_params[4]; /* x=strength (0=off), y=time_sec, z=0, w=0 */
+    float    water_up[4];     /* xyz=flat water plane normal in v_vpos space, w=1 if valid */
 } VkPushConstants;
 
 typedef struct {
@@ -2050,15 +2051,86 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                          (g_recomp_cfg.vk_water_strength > 0.001f) &&
                          st->use_tex && st->z_enable && !st->z_write &&
                          is_std_alpha_blend && vcnt >= 3u &&
-                         !g_textures[tid].has_alpha && tex_non_black;
-    bool use_pbr = enh && !is_2d_hud && g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_cand &&
+                         tex_non_black;
+    bool is_water_batch = false;
+
+    /* Identify genuine horizontal water planes geometrically (rejecting camera-facing
+     * translucent billboards/sprites that share v.a ~ 0.70, while accepting water frames
+     * packed onto mixed 128x128 atlases that also contain alpha-cutout tiles). */
+    if (is_water_cand && topo_idx == 0u && out_cnt >= 3u && g_cur_cam.valid && st->fb_h > 0u) {
+        const VkDk2Vertex *wtris = (const VkDk2Vertex *)(fr->vb_mapped +
+                                   (size_t)first_vert * sizeof(VkDk2Vertex));
+        const float *m = g_cur_cam.rot;
+        const float inv_ps = 1.0f / g_cur_cam.proj_scale;
+        uint32_t num_tris = out_cnt / 3u;
+        for (uint32_t t = 0; t < num_tris; t++) {
+            const VkDk2Vertex *v0 = &wtris[t * 3u + 0u];
+            const VkDk2Vertex *v1 = &wtris[t * 3u + 1u];
+            const VkDk2Vertex *v2 = &wtris[t * 3u + 2u];
+            if (!(v0->a > 0.62f && v0->a < 0.78f &&
+                  v1->a > 0.62f && v1->a < 0.78f &&
+                  v2->a > 0.62f && v2->a < 0.78f)) continue;
+            if (v0->rhw <= 1e-5f || v1->rhw <= 1e-5f || v2->rhw <= 1e-5f) continue;
+            if (v0->rhw > 1e5f   || v1->rhw > 1e5f   || v2->rhw > 1e5f)   continue;
+            float vp[3][3], wp[3][3];
+            const VkDk2Vertex *vv[3] = { v0, v1, v2 };
+            for (int k = 0; k < 3; k++) {
+                float vz = 1.0f / vv[k]->rhw;
+                float vx = (vv[k]->x - g_cur_cam.cx) * (vz * inv_ps);
+                float vy = (vv[k]->y - g_cur_cam.cy) * (vz * inv_ps);
+                vp[k][0] = vx; vp[k][1] = vy; vp[k][2] = vz;
+                wp[k][0] = m[0] * vx + m[1] * vy + m[2] * vz;
+                wp[k][1] = m[3] * vx + m[4] * vy + m[5] * vz;
+                wp[k][2] = m[6] * vx + m[7] * vy + m[8] * vz;
+            }
+            /* Reject camera-facing billboards (constant view Z => |nv.z| / |nv| ~ 1.0) */
+            float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
+            float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
+            float nvx = ve1y * ve2z - ve1z * ve2y;
+            float nvy = ve1z * ve2x - ve1x * ve2z;
+            float nvz = ve1x * ve2y - ve1y * ve2x;
+            float nvlen = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
+            if (nvlen < 1e-6f || fabsf(nvz) > 0.985f * nvlen) continue;
+
+            float e1x = wp[1][0] - wp[0][0], e1y = wp[1][1] - wp[0][1], e1z = wp[1][2] - wp[0][2];
+            float e2x = wp[2][0] - wp[0][0], e2y = wp[2][1] - wp[0][1], e2z = wp[2][2] - wp[0][2];
+            float nx = e1y * e2z - e1z * e2y;
+            float ny = e1z * e2x - e1x * e2z;
+            float nz = e1x * e2y - e1y * e2x;
+            float nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+            if (nlen < 1e-6f) continue;
+            float ax = fabsf(nx), ay = fabsf(ny), az = fabsf(nz);
+            int axis = (ay >= ax && ay >= az) ? 1 : ((az >= ax && az >= ay) ? 2 : 0);
+            float dom = (axis == 1) ? ay : ((axis == 2) ? az : ax);
+            if (dom > 0.80f * nlen) {
+                is_water_batch = true;
+                /* Row `axis` of m (= R^T) is the world cardinal axis in camera view space;
+                 * convert covector to dk2.vert v_vpos space: (vx/k, -vy/k, -vz) */
+                float k = g_cur_cam.proj_scale / (0.5f * (float)st->fb_h);
+                float ux =  m[axis * 3 + 0] * k;
+                float uy = -m[axis * 3 + 1] * k;
+                float uz = -m[axis * 3 + 2];
+                float ulen = sqrtf(ux * ux + uy * uy + uz * uz);
+                if (ulen > 1e-6f) {
+                    pc.water_up[0] = ux / ulen;
+                    pc.water_up[1] = uy / ulen;
+                    pc.water_up[2] = uz / ulen;
+                    pc.water_up[3] = 1.0f;
+                }
+                break;
+            }
+        }
+    }
+
+    bool use_pbr = enh && !is_2d_hud && g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_batch &&
                    tid > 0u && g_textures[tid].nrm_view != VK_NULL_HANDLE;
     pc.pbr_params[0] = use_pbr ? g_recomp_cfg.vk_pbr_bump : 0.0f;
     pc.pbr_params[1] = use_pbr ? g_recomp_cfg.vk_pbr_spec : 0.0f;
     pc.pbr_params[2] = use_pbr ? 1.0f : 0.0f;
     pc.pbr_params[3] = (st->fb_h > 0u) ? ((float)st->fb_w / (float)st->fb_h) : (4.0f / 3.0f);
-    pc.water_params[0] = is_water_cand ? g_recomp_cfg.vk_water_strength : 0.0f;
+    pc.water_params[0] = is_water_batch ? g_recomp_cfg.vk_water_strength : 0.0f;
     pc.water_params[1] = (float)(SDL_GetTicks() % 600000u) * 0.001f;
+
     vkCmdPushConstants(fr->cmd, g_pipe_layout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pc), &pc);
@@ -2071,14 +2143,10 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                                      (size_t)first_vert * sizeof(VkDk2Vertex));
         bool is_opaque_3d = st->z_enable && st->z_write && !st->alpha_blend &&
                             !st->alpha_test && (st->z_func != 8u /* D3DCMP_ALWAYS */);
-        bool is_rt_water = is_water_cand &&
-                           tri_ptr[0].a > 0.62f && tri_ptr[0].a < 0.78f &&
-                           tri_ptr[1].a > 0.62f && tri_ptr[1].a < 0.78f &&
-                           tri_ptr[2].a > 0.62f && tri_ptr[2].a < 0.78f;
-        if (is_opaque_3d || is_rt_water) {
+        if (is_opaque_3d || is_water_batch) {
             bool is_emissive = (tid > 0u) ? g_textures[tid].is_emissive : false;
             vk_rt_push_triangles(g_frame_idx, tri_ptr, out_cnt,
-                                 g_textures[tid].avg_rgb, is_rt_water, is_emissive);
+                                 g_textures[tid].avg_rgb, !is_opaque_3d && is_water_batch, is_emissive);
         } else if (is_additive && st->z_enable && (st->z_func != 8u)) {
             vk_rt_push_emitter(g_frame_idx, tri_ptr, out_cnt, g_textures[tid].avg_rgb);
         }

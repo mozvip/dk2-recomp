@@ -30,6 +30,7 @@ layout(push_constant) uniform RtTracePC {
     vec4  cam_r0;     // xyz = R^T row 0, w = proj_scale
     vec4  cam_r1;     // xyz = R^T row 1, w = cx
     vec4  cam_r2;     // xyz = R^T row 2, w = cy
+    vec4  cam_pos;    // xyz = camera world pos, w = unused
     vec4  vp_rect;    // x=vp_x0_uv, y=vp_y0_uv, z=vp_w_uv, w=vp_h_uv
     vec4  fb_and_rt;  // x=fb_w, y=fb_h, z=rt_w, w=rt_h
     vec4  params0;    // x=ao_strength, y=gi_strength, z=refl_strength, w=direct_strength
@@ -385,11 +386,15 @@ void main() {
         float ndv = clamp(dot(N0, V), 0.0, 1.0);
         vec3 N_refl = N0;
         if (is_water) {
-            float wx = sin(P0.x * 7.5 + time_sec * 2.1) * cos(P0.z * 6.3 - time_sec * 1.7);
-            float wz = cos(P0.x * 5.9 - time_sec * 1.9) * sin(P0.z * 8.1 + time_sec * 2.3);
+            // World-space horizontal tangent-plane ripples (axis-agnostic, calm subterranean speed)
+            vec3 P_world = pc.cam_pos.xyz + P0;
             vec3 T, B;
             make_onb(N0, T, B);
-            N_refl = normalize(N0 + (T * wx + B * wz) * 0.045);
+            float wu = dot(P_world, T);
+            float wv = dot(P_world, B);
+            float wx = sin(wu * 5.5 + time_sec * 0.55) * cos(wv * 4.7 - time_sec * 0.42);
+            float wz = cos(wu * 4.3 - time_sec * 0.48) * sin(wv * 6.1 + time_sec * 0.60);
+            N_refl = normalize(N0 + (T * wx + B * wz) * 0.016);
         } else {
             vec3 T, B;
             make_onb(N0, T, B);

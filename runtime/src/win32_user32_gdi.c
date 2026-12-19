@@ -898,7 +898,14 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
     if (strcasecmp(val_name, "HighWalls") == 0)                       { *out = 1;           return true; }
     if (strcasecmp(val_name, "Torture Details") == 0)                 { *out = 1;           return true; }
     if (strcasecmp(val_name, "Cheap Lighting") == 0)                  { *out = 0;           return true; }
-    if (strcasecmp(val_name, "Sine Wave Water") == 0)                 { *out = 1;           return true; }
+    if (strcasecmp(val_name, "Sine Wave Water") == 0) {
+        recomp_config_init();
+        bool vk_water = vk_renderer_is_enabled() &&
+                        g_recomp_cfg.enhancements_enabled &&
+                        g_recomp_cfg.vk_water_enabled;
+        *out = vk_water ? 0 : 1;
+        return true;
+    }
     if (strcasecmp(val_name, "Translucent Water") == 0)               { *out = 1;           return true; }
     if (strcasecmp(val_name, "EnvironmentMapping") == 0)              { *out = 1;           return true; }
     if (strcasecmp(val_name, "Shadow Level") == 0)                    { *out = 4;           return true; }
