@@ -732,7 +732,36 @@ fn apply_dk2_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[cfg(target_os = "windows")]
+fn prepend_msys2_path() {
+    let candidates = [
+        r"C:\msys64\clang64\bin",
+        r"C:\msys64\usr\bin",
+        r"D:\msys64\clang64\bin",
+        r"D:\msys64\usr\bin",
+    ];
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let existing: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut new_paths: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        let p = PathBuf::from(dir);
+        if p.is_dir() && !existing.iter().any(|e| e.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+            new_paths.push(p);
+        }
+    }
+    if !new_paths.is_empty() {
+        new_paths.extend(existing);
+        if let Ok(joined) = std::env::join_paths(new_paths) {
+            // SAFETY: Called at the very start of main() before spawning any threads.
+            unsafe { std::env::set_var("PATH", joined) };
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    prepend_msys2_path();
+
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Dungeon Keeper 2 — Recomp Launcher")
