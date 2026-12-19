@@ -1906,7 +1906,10 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         sin.sin_addr.s_addr = htonl(INADDR_ANY);
         const char *bind_env = getenv("DK2_NET_BIND");
         if (bind_env && bind_env[0]) {
-            resolve_ipv4(bind_env, &sin.sin_addr.s_addr);
+            uint32_t bind_ip = 0;
+            if (resolve_ipv4(bind_env, &bind_ip)) {
+                sin.sin_addr.s_addr = bind_ip;
+            }
         }
         sin.sin_port = htons(g_target_port);
         if (bind(ls, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(ls, 8) != 0) {
