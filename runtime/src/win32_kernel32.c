@@ -17,6 +17,23 @@ static void dk2_localtime(const time_t *t, struct tm *out) {
 #endif
 }
 
+static void dk2_gmtime(const time_t *t, struct tm *out) {
+#ifdef _WIN32
+    gmtime_s(out, t);
+#else
+    gmtime_r(t, out);
+#endif
+}
+
+static char *dk2_strcasestr(const char *haystack, const char *needle) {
+    if (!*needle) return (char *)haystack;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return (char *)p;
+    }
+    return NULL;
+}
+
 static int64_t dk2_utc_offset_sec(const time_t *t) {
 #ifdef _WIN32
     struct tm lt, gt;
@@ -144,9 +161,9 @@ static void resolve_guest_path(const char *win_path, char *out, size_t out_cap) 
     /* Upscale tiny in-game bitmap fonts for crisp readability at 1024x768+ (disable with DK2_LARGE_FONT=0) */
     const char *lf = getenv("DK2_LARGE_FONT");
     if (!lf || strcmp(lf, "0") != 0) {
-        char *f14 = strcasestr(norm, "FONT_INGAME14.bf4");
+        char *f14 = dk2_strcasestr(norm, "FONT_INGAME14.bf4");
         if (f14) memcpy(f14 + 11, "20", 2);
-        char *f10 = strcasestr(norm, "FONT_INGAME10.bf4");
+        char *f10 = dk2_strcasestr(norm, "FONT_INGAME10.bf4");
         if (f10) memcpy(f10 + 11, "16", 2);
     }
 
@@ -1327,7 +1344,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             uint16_t ms = (uint16_t)((ft / 10000ULL) % 1000ULL);
             time_t unix_sec = (total_sec > 11644473600ULL) ? (time_t)(total_sec - 11644473600ULL) : 0;
             struct tm tmv;
-            gmtime_r(&unix_sec, &tmv);
+            dk2_gmtime(&unix_sec, &tmv);
             mem_w16(c, dst + 0,  (uint16_t)(tmv.tm_year + 1900));
             mem_w16(c, dst + 2,  (uint16_t)(tmv.tm_mon + 1));
             mem_w16(c, dst + 4,  (uint16_t)tmv.tm_wday);
