@@ -120,6 +120,7 @@ add_executable(dk2_recomp
     runtime/src/win32_user32_gdi.c
     runtime/src/win32_directx.c
     runtime/src/win32_audio.c
+    runtime/src/win32_net.c
     runtime/src/win32_movie.c
     runtime/src/tex_replace.c
     runtime/src/vk_renderer.c
@@ -167,6 +168,7 @@ if(UNIX AND NOT APPLE)
 endif()
 if(WIN32)
     target_compile_definitions(dk2_recomp PRIVATE SDL_MAIN_HANDLED)
+    target_link_libraries(dk2_recomp PRIVATE ws2_32)
 endif()
 
 # Lifted code intentionally has unused labels / local temps / sign conversions.

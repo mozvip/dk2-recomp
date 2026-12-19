@@ -1009,6 +1009,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
 
     /* WINMM */
     if (strcmp(name, "timeGetTime") == 0) {
+        win32_net_pump(c);
         stdcall_ret(c, 0, SDL_GetTicks());
         return true;
     }
@@ -1150,6 +1151,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
         win32_pump_sdl_events();
         win32_input_pump_listeners(c);
         win32_audio_pump(c);
+        win32_net_pump(c);
         if (g_msg_head != g_msg_tail) {
             uint32_t msg_va = stdcall_arg(c, 0);
             uint32_t flags  = stdcall_arg(c, 4);

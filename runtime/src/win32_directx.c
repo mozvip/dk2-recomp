@@ -847,6 +847,7 @@ static void present_guest_framebuffer(CpuState *c) {
         win32_pump_sdl_events();
         win32_input_pump_listeners(c);
         win32_audio_pump(c);
+        win32_net_pump(c);
         return;
     }
     g_frame_num++;
@@ -1182,6 +1183,7 @@ static void present_guest_framebuffer(CpuState *c) {
     win32_pump_sdl_events();
     win32_input_pump_listeners(c);
     win32_audio_pump(c);
+    win32_net_pump(c);
 }
 
 void win32_dx_present_movie_frame(uint32_t w, uint32_t h, const uint32_t *rgba) {
@@ -1284,27 +1286,6 @@ bool win32_dispatch_directx(CpuState *c, const char *dll, const char *name) {
         printf("[win32-dx] DirectSoundCreate -> DSERR_NODRIVER\n");
         stdcall_ret(c, 3, 0x88780078u /* DSERR_NODRIVER */);
         return true;
-    }
-    if (strcasecmp(dll, "weanetr.dll") == 0) {
-        if (strstr(name, "StartupNetwork"))       { stdcall_ret(c, 1, 1); return true; }
-        if (strstr(name, "ShutdownNetwork"))      { stdcall_ret(c, 0, 1); return true; }
-        if (strstr(name, "DestroySession"))       { stdcall_ret(c, 0, 1); return true; }
-        if (strstr(name, "GetCurrentMs"))         { stdcall_ret(c, 0, SDL_GetTicks()); return true; }
-        if (strstr(name, "SetupConnection"))      { stdcall_ret(c, 3, 1); return true; }
-        if (strstr(name, "EnumerateServices"))    { stdcall_ret(c, 2, 1); return true; }
-        if (strstr(name, "EnumerateSessions"))    { stdcall_ret(c, 4, 1); return true; }
-        if (strstr(name, "DumpPlayer") || strstr(name, "GetPlayerInfo") || strstr(name, "EnableNewPlayers")) {
-            stdcall_ret(c, 1, 0); return true;
-        }
-        if (strstr(name, "GetSessionDesc") || strstr(name, "SetSessionDesc") || strstr(name, "GetPlayerDesc")) {
-            stdcall_ret(c, 2, 0); return true;
-        }
-        if (strstr(name, "CreateNetworkAddress") || strstr(name, "JoinSession") || strstr(name, "SendChat")) {
-            stdcall_ret(c, 4, 0); return true;
-        }
-        if (strstr(name, "CreateSession") || strstr(name, "SendData")) {
-            stdcall_ret(c, 5, 0); return true;
-        }
     }
     fprintf(stderr, "[win32-dx] Stub %s!%s (ESP=0x%08x)\n", dll, name, c->esp);
     stdcall_ret(c, 0, 0);

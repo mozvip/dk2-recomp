@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
 
 use crate::pe::PeImage;
 
@@ -18,6 +18,13 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
     let mut starts: BTreeSet<u32> = BTreeSet::new();
     let mut heuristic_starts: BTreeSet<u32> = BTreeSet::new();
     let mut cond_branches: Vec<(u32, u32)> = Vec::new();
+    // Addresses immediately following a real, non-padding fallthrough instruction (e.g. `8b cc` = `mov ecx, esp`).
+    // A 0xCC/0x90/0xC3 byte at `va - 1` inside such an instruction is an operand byte, NOT inter-function padding.
+    let mut fallthrough_ends: HashSet<u32> = HashSet::new();
+    // Addresses immediately following an unconditional/indirect branch (e.g. `e9 xx xx xx xx` ending right on
+    // a 16-byte boundary with zero padding bytes before the next function, like 0x00537c30).
+    let mut branch_ends: HashSet<u32> = HashSet::new();
+    let mut imm_candidates: Vec<u32> = Vec::new();
     starts.insert(pe.entry_va);
 
     // 1. Scan executable sections for direct CALL targets
@@ -34,6 +41,17 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
             let instr = decoder.decode();
             if instr.is_invalid() {
                 continue;
+            }
+            if instr.flow_control() == FlowControl::Next
+                && !matches!(instr.mnemonic(), Mnemonic::Nop | Mnemonic::Int3)
+                && !is_alignment_nop(&instr)
+            {
+                fallthrough_ends.insert(instr.next_ip() as u32);
+            } else if matches!(
+                instr.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+            ) {
+                branch_ends.insert(instr.next_ip() as u32);
             }
             if instr.flow_control() == FlowControl::Call
                 && matches!(instr.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16)
@@ -58,7 +76,7 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
                 && matches!(instr.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16)
             {
                 let target = instr.near_branch32();
-                if (target & 0xF) == 0 && pe.va_is_executable(target) && looks_like_prologue(pe, target) {
+                if (target & 0xF) == 0 && pe.va_is_executable(target) && looks_like_prologue(pe, target, &fallthrough_ends) {
                     heuristic_starts.insert(target);
                 }
             }
@@ -66,8 +84,8 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
             for op in 0..instr.op_count() {
                 if instr.op_kind(op) == OpKind::Immediate32 {
                     let imm = instr.immediate32();
-                    if (imm & 0xF) == 0 && pe.va_is_executable(imm) && looks_like_prologue(pe, imm) {
-                        starts.insert(imm);
+                    if (imm & 0xF) == 0 && pe.va_is_executable(imm) {
+                        imm_candidates.push(imm);
                     }
                 }
             }
@@ -75,13 +93,24 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
 
         // Also catch 16-byte-aligned MSVC `push ebp; mov ebp, esp` functions preceded by NOP/INT3 padding
         for off in (16..bytes.len().saturating_sub(3)).step_by(16) {
+            let va = sec.va + off as u32;
             if matches!(bytes[off - 1], 0x90 | 0xCC)
+                && !fallthrough_ends.contains(&va)
                 && bytes[off] == 0x55
                 && bytes[off + 1] == 0x8B
                 && bytes[off + 2] == 0xEC
             {
-                starts.insert(sec.va + off as u32);
+                starts.insert(va);
             }
+        }
+    }
+
+    // 1b. Resolve Immediate32 callback candidates now that fallthrough_ends and branch_ends are complete
+    for imm in imm_candidates {
+        if looks_like_prologue(pe, imm, &fallthrough_ends) {
+            starts.insert(imm);
+        } else if branch_ends.contains(&imm) && looks_like_prologue_body(pe, imm) {
+            heuristic_starts.insert(imm);
         }
     }
 
@@ -99,10 +128,19 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
         for (off, w) in bytes.windows(4).enumerate() {
             let ptr = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
             if (off & 3) == 0 {
-                if pe.va_is_executable(ptr) && looks_like_prologue(pe, ptr) {
-                    starts.insert(ptr);
+                if pe.va_is_executable(ptr) {
+                    if looks_like_prologue(pe, ptr, &fallthrough_ends) {
+                        starts.insert(ptr);
+                    } else if (ptr & 0xF) == 0
+                        && branch_ends.contains(&ptr)
+                        && looks_like_prologue_body(pe, ptr)
+                    {
+                        // Function preceded directly by `jmp` ending on a 16-byte boundary (zero pad bytes).
+                        // Put in heuristic_starts so intra-function conditional branches prune false splits.
+                        heuristic_starts.insert(ptr);
+                    }
                 }
-            } else if (ptr & 0xF) == 0 && pe.va_is_executable(ptr) && looks_like_packed_fn(pe, ptr) {
+            } else if (ptr & 0xF) == 0 && pe.va_is_executable(ptr) && looks_like_packed_fn(pe, ptr, &fallthrough_ends) {
                 starts.insert(ptr);
             }
         }
@@ -152,16 +190,35 @@ pub fn discover_functions(pe: &PeImage) -> Vec<DiscoveredFunction> {
     out
 }
 
+/// Returns true for multi-byte compiler alignment NOPs like `mov reg, reg` or `lea reg, [reg+0]`.
+fn is_alignment_nop(instr: &iced_x86::Instruction) -> bool {
+    match instr.mnemonic() {
+        Mnemonic::Mov => {
+            instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op0_register() == instr.op1_register()
+        }
+        Mnemonic::Lea => {
+            instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Memory
+                && instr.memory_base() == instr.op0_register()
+                && instr.memory_index() == iced_x86::Register::None
+                && instr.memory_displacement32() == 0
+        }
+        _ => false,
+    }
+}
+
 /// Stricter prologue check for unaligned 1-byte-packed (#pragma pack(1)) tables in .data
 /// so random bytes matching a single 0x90 ModRM byte (e.g. `8a 90`) never split an instruction.
-fn looks_like_packed_fn(pe: &PeImage, va: u32) -> bool {
+fn looks_like_packed_fn(pe: &PeImage, va: u32, fallthrough_ends: &HashSet<u32>) -> bool {
     let Some(b) = pe.slice_va(va, 16) else { return false; };
     if b.len() < 3 { return false; }
     let prev_ok = pe.slice_va(va.wrapping_sub(2), 2).is_some_and(|p| {
         (p[0] == 0x90 && p[1] == 0x90)
             || (p[0] == 0xCC && p[1] == 0xCC)
             || (p[0] == 0xC3 && p[1] == 0x90)
-            || p[1] == 0xC3
+            || (p[1] == 0xC3 && !fallthrough_ends.contains(&va))
     }) || pe.slice_va(va.wrapping_sub(3), 3).is_some_and(|p| p[0] == 0xC2 && p[2] == 0x00);
     if !prev_ok {
         return false;
@@ -169,7 +226,7 @@ fn looks_like_packed_fn(pe: &PeImage, va: u32) -> bool {
     matches!(b[0], 0x55 | 0x53 | 0x56 | 0x57 | 0x51 | 0x64 | 0x83 | 0x81 | 0x8B | 0xA0 | 0xA1 | 0xB8 | 0xB9 | 0x6A | 0x68 | 0x33 | 0xC3 | 0xE9)
 }
 
-fn looks_like_prologue(pe: &PeImage, va: u32) -> bool {
+fn looks_like_prologue(pe: &PeImage, va: u32, fallthrough_ends: &HashSet<u32>) -> bool {
     let Some(b) = pe.slice_va(va, 16) else {
         return false;
     };
@@ -178,10 +235,13 @@ fn looks_like_prologue(pe: &PeImage, va: u32) -> bool {
     }
     // Require the preceding byte to look like inter-function padding/ret (0x90/0xCC/0xC3)
     // or `ret imm16` (C2 xx 00) or section start, so random data values or intra-function jumps
-    // can never split a function.
-    let prev_ok = pe
+    // can never split a function. Reject single-byte 0x90/0xCC/0xC3 matches when linear decode
+    // shows that byte was an operand/ModRM byte of a real fallthrough instruction (e.g. `8b cc`
+    // = `mov ecx, esp` right before 0x00550020).
+    let prev_single_pad = pe
         .slice_va(va.wrapping_sub(1), 1)
-        .map_or(true, |p| matches!(p[0], 0x90 | 0xCC | 0xC3))
+        .map_or(true, |p| matches!(p[0], 0x90 | 0xCC | 0xC3) && !fallthrough_ends.contains(&va));
+    let prev_ok = prev_single_pad
         || pe
             .slice_va(va.wrapping_sub(3), 3)
             .is_some_and(|p| (p[0] == 0xC2 && p[2] == 0x00) || (p[0] == 0xFF && (p[1] & 0xF8) == 0x60))
@@ -189,6 +249,16 @@ fn looks_like_prologue(pe: &PeImage, va: u32) -> bool {
             .slice_va(va.wrapping_sub(4), 4)
             .is_some_and(|p| pe.va_is_executable(u32::from_le_bytes([p[0], p[1], p[2], p[3]])));
     if !prev_ok {
+        return false;
+    }
+    looks_like_prologue_body(pe, va)
+}
+
+fn looks_like_prologue_body(pe: &PeImage, va: u32) -> bool {
+    let Some(b) = pe.slice_va(va, 16) else {
+        return false;
+    };
+    if b.len() < 3 {
         return false;
     }
     // 16-byte aligned code pointers in .rdata/.data (MSVC aligns all functions & CRT$XCU thunks to 16 bytes)

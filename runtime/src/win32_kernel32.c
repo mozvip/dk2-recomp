@@ -312,9 +312,15 @@ bool win32_hle_init(CpuState *cpu, const char *game_dir, const char *exe_path, c
     memcpy(cpu->mem + g_cmdline_va, cmd, strlen(cmd) + 1);
     g_env_va = win32_guest_alloc(cpu, 64, true);
 
-    /* Populate IAT slots with synthetic trampoline addresses */
+    /* Populate IAT slots with synthetic trampoline addresses (or data pointers for imported GUIDs) */
     for (uint32_t i = 0; i < g_recomp_iat_count; i++) {
-        mem_w32(cpu, g_recomp_iat_table[i].iat_va, IAT_TRAMPOLINE_BASE + i);
+        if (strcasecmp(g_recomp_iat_table[i].dll, "weanetr.dll") == 0 &&
+            (strstr(g_recomp_iat_table[i].name, "BFAID_INet") ||
+             strstr(g_recomp_iat_table[i].name, "BFAID_MODEM"))) {
+            win32_net_init_iat_data(cpu, g_recomp_iat_table[i].iat_va, g_recomp_iat_table[i].name);
+        } else {
+            mem_w32(cpu, g_recomp_iat_table[i].iat_va, IAT_TRAMPOLINE_BASE + i);
+        }
     }
     return true;
 }
@@ -323,6 +329,7 @@ void win32_hle_shutdown(void) {
     static bool s_done = false;
     if (s_done) return;
     s_done = true;
+    win32_net_shutdown();
     win32_audio_shutdown();
     win32_ui_shutdown();
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
@@ -369,9 +376,12 @@ bool win32_hle_try_dispatch(CpuState *cpu, uint32_t target_va) {
                strcasecmp(ent->dll, "ADVAPI32.dll") == 0 ||
                strcasecmp(ent->dll, "WINMM.dll") == 0 ||
                strcasecmp(ent->dll, "ole32.dll") == 0 ||
-               strcasecmp(ent->dll, "IMM32.dll") == 0 ||
-               strcasecmp(ent->dll, "WSOCK32.dll") == 0) {
+               strcasecmp(ent->dll, "IMM32.dll") == 0) {
         if (win32_dispatch_user32_gdi(cpu, ent->dll, ent->name)) return true;
+    } else if (strcasecmp(ent->dll, "WSOCK32.dll") == 0) {
+        if (win32_dispatch_wsock32(cpu, ent->name, ent->ordinal)) return true;
+    } else if (strcasecmp(ent->dll, "weanetr.dll") == 0) {
+        if (win32_dispatch_weanetr(cpu, ent->name)) return true;
     } else if (strcasecmp(ent->dll, "QMIXER.dll") == 0) {
         if (win32_dispatch_audio(cpu, ent->dll, ent->name)) return true;
     } else {
@@ -870,6 +880,9 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         uint32_t fn_arg = (param && param + 0x50 <= c->mem_size) ? mem_r32(c, param + 0x4c) : 0;
         if (fn == 0x0060d4a0u && fn_arg) {
             win32_audio_set_mgr(fn_arg);
+        } else if (fn == 0x00522870u && fn_arg && (uint64_t)fn_arg + 0xFE00u <= c->mem_size) {
+            mem_w32(c, fn_arg + 0xFDF6u, 1u);
+            win32_net_set_game_mgr(fn_arg);
         } else if (fn == 0x00618190u && fn_arg && fn_arg + 0x10u <= c->mem_size) {
             uint32_t stream_mgr = mem_r32(c, fn_arg + 0x0cu);
             if (stream_mgr && stream_mgr + 0x10u <= c->mem_size) {
@@ -1098,6 +1111,122 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             g_last_error = 2;
             stdcall_ret(c, 1, 0xFFFFFFFFu);
         }
+        return true;
+    }
+    if (strcmp(name, "SetFileAttributesA") == 0) {
+        stdcall_ret(c, 2, 1);
+        return true;
+    }
+    if (strcmp(name, "DeleteFileA") == 0) {
+        char host_path[1024];
+        resolve_guest_path(guest_cstr(c, stdcall_arg(c, 0)), host_path, sizeof(host_path));
+        int ok = (remove(host_path) == 0) ? 1 : 0;
+        if (!ok) g_last_error = 2;
+        stdcall_ret(c, 1, (uint32_t)ok);
+        return true;
+    }
+    if (strcmp(name, "MoveFileA") == 0) {
+        char src_path[1024], dst_path[1024];
+        resolve_guest_path(guest_cstr(c, stdcall_arg(c, 0)), src_path, sizeof(src_path));
+        resolve_guest_path(guest_cstr(c, stdcall_arg(c, 1)), dst_path, sizeof(dst_path));
+        int ok = (rename(src_path, dst_path) == 0) ? 1 : 0;
+        if (!ok) g_last_error = 2;
+        stdcall_ret(c, 2, (uint32_t)ok);
+        return true;
+    }
+    if (strcmp(name, "FlushFileBuffers") == 0) {
+        uint32_t h = stdcall_arg(c, 0);
+        if (h >= FILE_HANDLE_BASE && h < FILE_HANDLE_BASE + MAX_OPEN_FILES) {
+            FILE *f = g_open_files[h - FILE_HANDLE_BASE];
+            if (f) fflush(f);
+        }
+        stdcall_ret(c, 1, 1);
+        return true;
+    }
+    if (strcmp(name, "SetEndOfFile") == 0) {
+        uint32_t h = stdcall_arg(c, 0);
+        if (h >= FILE_HANDLE_BASE && h < FILE_HANDLE_BASE + MAX_OPEN_FILES) {
+            FILE *f = g_open_files[h - FILE_HANDLE_BASE];
+            if (f) {
+                fflush(f);
+                long pos = ftell(f);
+                if (pos >= 0) {
+#ifdef _WIN32
+                    (void)_chsize(fileno(f), pos);
+#else
+                    if (ftruncate(fileno(f), (off_t)pos) != 0) {}
+#endif
+                }
+            }
+        }
+        stdcall_ret(c, 1, 1);
+        return true;
+    }
+    if (strcmp(name, "GetComputerNameA") == 0) {
+        uint32_t buf_va  = stdcall_arg(c, 0);
+        uint32_t size_va = stdcall_arg(c, 1);
+        char cname[64] = "DK2HOST";
+#ifdef _WIN32
+        const char *env_cn = getenv("COMPUTERNAME");
+        if (env_cn && env_cn[0]) snprintf(cname, sizeof(cname), "%s", env_cn);
+#else
+        if (gethostname(cname, sizeof(cname) - 1) == 0 && cname[0]) {
+            cname[sizeof(cname) - 1] = '\0';
+            char *dot = strchr(cname, '.');
+            if (dot) *dot = '\0';
+        } else {
+            snprintf(cname, sizeof(cname), "DK2HOST");
+        }
+#endif
+        uint32_t len = (uint32_t)strlen(cname);
+        if (len > 15u) { len = 15u; cname[15] = '\0'; }
+        uint32_t cap = (size_va && (uint64_t)size_va + 4u <= c->mem_size) ? mem_r32(c, size_va) : 0u;
+        if (!buf_va || cap <= len || (uint64_t)buf_va + len + 1u > c->mem_size) {
+            if (size_va && (uint64_t)size_va + 4u <= c->mem_size) mem_w32(c, size_va, len + 1u);
+            g_last_error = 111; /* ERROR_BUFFER_OVERFLOW */
+            stdcall_ret(c, 2, 0);
+            return true;
+        }
+        memcpy(c->mem + buf_va, cname, len + 1u);
+        mem_w32(c, size_va, len);
+        stdcall_ret(c, 2, 1);
+        return true;
+    }
+    if (strcmp(name, "IsBadCodePtr") == 0) {
+        uint32_t ptr = stdcall_arg(c, 0);
+        stdcall_ret(c, 1, (ptr == 0 || ptr >= c->mem_size) ? 1u : 0u);
+        return true;
+    }
+    if (strcmp(name, "ExitThread") == 0) {
+        stdcall_ret(c, 1, 0);
+        return true;
+    }
+    if (strcmp(name, "SetEnvironmentVariableA") == 0 || strcmp(name, "SetStdHandle") == 0) {
+        stdcall_ret(c, 2, 1);
+        return true;
+    }
+    if (strcmp(name, "GetLocaleInfoW") == 0 || strcmp(name, "GetLocaleInfoA") == 0) {
+        stdcall_ret(c, 4, 0);
+        return true;
+    }
+    if (strcmp(name, "CompareStringW") == 0) {
+        stdcall_ret(c, 6, 0);
+        return true;
+    }
+    if (strcmp(name, "CompareStringA") == 0) {
+        uint32_t flags = stdcall_arg(c, 1);
+        uint32_t s1_va = stdcall_arg(c, 2);
+        int32_t  c1    = (int32_t)stdcall_arg(c, 3);
+        uint32_t s2_va = stdcall_arg(c, 4);
+        int32_t  c2    = (int32_t)stdcall_arg(c, 5);
+        const char *s1 = (s1_va < c->mem_size) ? (const char *)(c->mem + s1_va) : "";
+        const char *s2 = (s2_va < c->mem_size) ? (const char *)(c->mem + s2_va) : "";
+        size_t l1 = (c1 < 0) ? strlen(s1) : (size_t)c1;
+        size_t l2 = (c2 < 0) ? strlen(s2) : (size_t)c2;
+        size_t lm = (l1 < l2) ? l1 : l2;
+        int cmp = (flags & 1u) ? strncasecmp(s1, s2, lm) : strncmp(s1, s2, lm);
+        if (cmp == 0) cmp = (l1 < l2) ? -1 : (l1 > l2 ? 1 : 0);
+        stdcall_ret(c, 6, (cmp < 0) ? 1u : (cmp > 0 ? 3u : 2u));
         return true;
     }
     if (strcmp(name, "FindFirstFileA") == 0) {
@@ -1402,7 +1531,9 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
     }
     if (strcmp(name, "Sleep") == 0) {
         uint32_t ms = stdcall_arg(c, 0);
+        win32_net_pump(c);
         if (ms > 0 && ms < 5000) usleep(ms * 1000u);
+        win32_net_pump(c);
         stdcall_ret(c, 1, 0);
         return true;
     }
