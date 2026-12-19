@@ -30,6 +30,10 @@ void main() {
     vec4 cur_c = imageLoad(u_cur_raw,  pix);
     vec4 cur_g = imageLoad(u_cur_gbuf, pix);
 
+    if (any(isnan(cur_c)) || any(isinf(cur_c))) {
+        cur_c = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
     // Always copy current gbuf to history gbuf for next frame
     imageStore(u_out_gbuf, pix, cur_g);
 
@@ -84,22 +88,34 @@ void main() {
         return;
     }
 
-    // Disocclusion check: world normal similarity + relative depth similarity
+    // Disocclusion check: world normal similarity + Euclidean ray distance similarity
     float ndot = dot(cur_g.xyz, prev_g.xyz);
-    float drel = abs(prev_view.z - prev_g.w) / max(cur_g.w, 0.5);
+    float prev_dist = length(prev_view);
+    float drel = abs(prev_dist - prev_g.w) / max(cur_g.w, 0.5);
     if (ndot < 0.88 || drel > 0.16) {
         imageStore(u_out_hist, pix, cur_c);
         return;
     }
 
+    vec4 prev_c = imageLoad(u_prev_hist, prev_pix);
+    if (any(isnan(prev_c)) || any(isinf(prev_c))) {
+        imageStore(u_out_hist, pix, cur_c);
+        return;
+    }
+
     // 3x3 neighborhood variance clamping (anti-ghosting for moving creatures & flickering torches)
-    vec4 m1 = vec4(0.0);
-    vec4 m2 = vec4(0.0);
-    float cnt = 0.0;
+    // Skip miss pixels so geometry silhouettes don't pull the clamp box toward black.
+    vec4 m1 = cur_c;
+    vec4 m2 = cur_c * cur_c;
+    float cnt = 1.0;
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
             ivec2 q = clamp(pix + ivec2(dx, dy), ivec2(0), sz - ivec2(1));
+            vec4 qg = imageLoad(u_cur_gbuf, q);
+            if (qg.w <= 0.0001) continue;
             vec4 c = imageLoad(u_cur_raw, q);
+            if (any(isnan(c)) || any(isinf(c))) continue;
             m1 += c;
             m2 += c * c;
             cnt += 1.0;
@@ -107,7 +123,6 @@ void main() {
     }
     vec4 mean  = m1 / cnt;
     vec4 sigma = sqrt(max(m2 / cnt - mean * mean, vec4(0.0)));
-    vec4 prev_c = imageLoad(u_prev_hist, prev_pix);
     prev_c = clamp(prev_c, mean - sigma * 1.65, mean + sigma * 1.65);
 
     float alpha = clamp(ubo.prev_r2.w, 0.05, 1.0);

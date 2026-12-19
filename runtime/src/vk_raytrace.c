@@ -1047,6 +1047,10 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         if (fabsf(v0->rhw - 1.0f) < 1e-4f &&
             fabsf(v1->rhw - 1.0f) < 1e-4f &&
             fabsf(v2->rhw - 1.0f) < 1e-4f) continue;
+        /* For translucent water batches, only accept genuine DK2 water triangles (v.a ~ 0.70) */
+        if (is_water && !(v0->a > 0.62f && v0->a < 0.78f &&
+                          v1->a > 0.62f && v1->a < 0.78f &&
+                          v2->a > 0.62f && v2->a < 0.78f)) continue;
 
         float p[3][3];
         const VkDk2Vertex *vv[3] = { v0, v1, v2 };
@@ -1106,7 +1110,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     RtFrame *rf = &g_rt_frames[frame_idx % VK_RT_MAX_FRAMES];
     g_last_tri_count = rf->tri_count;
     g_last_light_cnt = rf->light_count;
-    if (!rf->cam.valid || rf->tri_count == 0u) return false;
+    if (!rf->cam.valid || rf->tri_count == 0u) {
+        g_has_prev_cam = false;
+        return false;
+    }
 
     /* 1. Build per-frame BLAS */
     VkAccelerationStructureGeometryKHR blas_geom = {
@@ -1138,8 +1145,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     pfn_CmdBuildAS(cmd, 1, &blas_bgi, &p_blas_range);
 
     VkMemoryBarrier mb_blas = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    mb_blas.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    mb_blas.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    mb_blas.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                            VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    mb_blas.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                            VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
     vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -1176,6 +1185,19 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
                          VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb_tlas, 0, NULL, 0, NULL);
+
+    /* Ensure previous in-flight frame's temporal/denoise passes finished reading
+     * shared g_rt_raw and g_rt_gbuf before this frame's rt_trace overwrites them. */
+    rt_cmd_barrier_img(cmd, g_rt_raw.image,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    rt_cmd_barrier_img(cmd, g_rt_gbuf.image,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     /* 3. Dispatch Multi-Bounce Path Tracer (rt_trace.comp) */
     uint32_t gx = (g_rt_raw.w + 7u) / 8u;
@@ -1228,6 +1250,18 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     uint32_t cur_h = g_hist_idx & 1u;
     bool temporal_ok = params->temporal && g_has_prev_cam && (g_prev_full_pt == params->full_pt);
 
+    /* Ensure previous frame finished reading g_rt_hist[cur_h] / g_rt_hist_gbuf[cur_h] before overwrite */
+    rt_cmd_barrier_img(cmd, g_rt_hist[cur_h].image,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    rt_cmd_barrier_img(cmd, g_rt_hist_gbuf[cur_h].image,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
     RtCamUBO *ubo = rf->cam_ubo_mapped;
     ubo->cur_pos[0] = rf->cam.pos[0]; ubo->cur_pos[1] = rf->cam.pos[1]; ubo->cur_pos[2] = rf->cam.pos[2];
     ubo->cur_pos[3] = rf->cam.proj_scale;
@@ -1271,6 +1305,11 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     /* 5. Edge-aware bilateral denoise pass 0 (step = 1: rt_hist[cur] -> rt_tmp) */
+    rt_cmd_barrier_img(cmd, g_rt_tmp.image,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_denoise);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_denoise,
                             0, 1, &g_ds_denoise_hist[cur_h], 0, NULL);

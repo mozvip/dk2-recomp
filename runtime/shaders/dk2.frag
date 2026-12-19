@@ -143,6 +143,11 @@ void main() {
             discard;
         }
     }
+    // Discard completely transparent pixels on standard SRC_ALPHA/INV_SRC_ALPHA draws
+    // so billboard/icon cutouts never write invisible depth into SSAO.
+    if ((pc.state_bits.w & 2u) != 0u && col.a <= (0.5 / 255.0)) {
+        discard;
+    }
 
     if (use_tex && pc.pbr_params.z > 0.5 && (pc.pbr_params.x > 0.001 || pc.pbr_params.y > 0.001)) {
         vec3 dp1  = dFdx(v_vpos);
@@ -291,7 +296,7 @@ void main() {
 
     // For non-blended draws in the 3D pass, encode 2D HUD mask in destination alpha
     // (1.0 = 2D HUD/UI untouched by PT/SSAO/Bloom, 0.0 = 3D scene)
-    if (pc.state_bits.w == 0u) {
+    if ((pc.state_bits.w & 1u) == 0u) {
         col.a = (pc.state_bits.z != 0u) ? 1.0 : 0.0;
     }
 

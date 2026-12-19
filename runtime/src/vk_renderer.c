@@ -80,6 +80,7 @@ typedef struct {
     uint32_t        nrm_w, nrm_h, nrm_mips;
     float           avg_rgb[3]; /* Average albedo for RT bounce/reflection shading */
     bool            is_emissive;/* Heuristic emissive flag (lava/fire) for RT GI */
+    bool            has_alpha;  /* Texture has transparent cutout regions (sprites/icons/flowers) */
     VkDescriptorSet sets[4]; /* [wrap_u * 2 + wrap_v] */
 } VkTexSlot;
 
@@ -567,15 +568,19 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
 
     upload_image_rgba(slot->image, w, h, mips, rgba, is_reuse);
 
-    /* Compute fast subsampled average RGB & lava/fire emissive hint for RT bounce lighting */
+    /* Compute fast subsampled average RGB, transparency, & lava/fire emissive hint for RT */
     {
         uint32_t total = w * h;
         uint32_t step = (total > 256u) ? (total / 256u) : 1u;
         double sr = 0.0, sg = 0.0, sb = 0.0;
         uint32_t cnt = 0;
+        uint32_t sampled = 0;
+        uint32_t trans_cnt = 0;
         for (uint32_t i = 0; i < total; i += step) {
             uint32_t px = rgba[i];
             uint32_t a = (px >> 24) & 0xFFu;
+            sampled++;
+            if (a < 128u) trans_cnt++;
             if (a < 32u) continue;
             sr += (double)(px & 0xFFu);
             sg += (double)((px >> 8) & 0xFFu);
@@ -590,6 +595,7 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
         } else {
             slot->avg_rgb[0] = slot->avg_rgb[1] = slot->avg_rgb[2] = 0.5f;
         }
+        slot->has_alpha = (sampled > 0u && trans_cnt * 20u > sampled);
         slot->is_emissive = (slot->avg_rgb[0] > 0.52f &&
                              slot->avg_rgb[0] > slot->avg_rgb[2] * 2.1f &&
                              slot->avg_rgb[1] > 0.14f);
@@ -1248,15 +1254,26 @@ static bool create_swapchain_objects(bool vsync) {
         VkSubpassDependency deps[2] = {};
         deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
         deps[0].dstSubpass = 0;
-        deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
         deps[1].srcSubpass = 0;
         deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
         deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
@@ -2021,15 +2038,19 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     pc.state_bits[1] = (st->alpha_test ? 1u : 0u) |
                        ((st->alpha_func & 0xFu) << 4) |
                        ((st->alpha_ref  & 0xFFu) << 8);
+    bool is_std_alpha_blend = st->alpha_blend && st->src_blend == 5u && st->dst_blend == 6u;
     pc.state_bits[2] = is_2d_hud ? 1u : 0u;
-    pc.state_bits[3] = st->alpha_blend ? 1u : 0u;
+    pc.state_bits[3] = (st->alpha_blend ? 1u : 0u) | (is_std_alpha_blend ? 2u : 0u);
     bool enh = g_recomp_cfg.enhancements_enabled;
     bool is_additive = st->alpha_blend && (st->dst_blend == 2u /* D3DBLEND_ONE */);
+    bool tex_non_black = (g_textures[tid].avg_rgb[0] > 0.04f ||
+                          g_textures[tid].avg_rgb[1] > 0.04f ||
+                          g_textures[tid].avg_rgb[2] > 0.04f);
     bool is_water_cand = enh && !is_2d_hud && g_recomp_cfg.vk_water_enabled &&
                          (g_recomp_cfg.vk_water_strength > 0.001f) &&
                          st->use_tex && st->z_enable && !st->z_write &&
-                         st->alpha_blend && st->src_blend == 5u && st->dst_blend == 6u &&
-                         vcnt >= 3u;
+                         is_std_alpha_blend && vcnt >= 3u &&
+                         !g_textures[tid].has_alpha && tex_non_black;
     bool use_pbr = enh && !is_2d_hud && g_recomp_cfg.vk_pbr_enabled && !is_additive && !is_water_cand &&
                    tid > 0u && g_textures[tid].nrm_view != VK_NULL_HANDLE;
     pc.pbr_params[0] = use_pbr ? g_recomp_cfg.vk_pbr_bump : 0.0f;
@@ -2050,10 +2071,14 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                                      (size_t)first_vert * sizeof(VkDk2Vertex));
         bool is_opaque_3d = st->z_enable && st->z_write && !st->alpha_blend &&
                             !st->alpha_test && (st->z_func != 8u /* D3DCMP_ALWAYS */);
-        if (is_opaque_3d || is_water_cand) {
+        bool is_rt_water = is_water_cand &&
+                           tri_ptr[0].a > 0.62f && tri_ptr[0].a < 0.78f &&
+                           tri_ptr[1].a > 0.62f && tri_ptr[1].a < 0.78f &&
+                           tri_ptr[2].a > 0.62f && tri_ptr[2].a < 0.78f;
+        if (is_opaque_3d || is_rt_water) {
             bool is_emissive = (tid > 0u) ? g_textures[tid].is_emissive : false;
             vk_rt_push_triangles(g_frame_idx, tri_ptr, out_cnt,
-                                 g_textures[tid].avg_rgb, is_water_cand, is_emissive);
+                                 g_textures[tid].avg_rgb, is_rt_water, is_emissive);
         } else if (is_additive && st->z_enable && (st->z_func != 8u)) {
             vk_rt_push_emitter(g_frame_idx, tri_ptr, out_cnt, g_textures[tid].avg_rgb);
         }
@@ -2245,8 +2270,8 @@ void vk_renderer_composite_hud(uint32_t fb_w, uint32_t fb_h, const uint32_t *rgb
         if (fr->hud_stage_mapped && g_hud_tex.image) {
             cmd_image_barrier(fr->cmd, g_hud_tex.image,
                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                              0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 1);
             size_t off = 0;
             for (uint32_t b = 0; b < band_count; b++) {

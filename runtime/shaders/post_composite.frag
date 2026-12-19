@@ -31,7 +31,7 @@ void main() {
                 // Full Path Tracing mode with full-res albedo remodulation:
                 // rt.rgb = denoised lighting irradiance, rt.a = smooth DK2 vertex lighting luma
                 float irrad_sum = rt.r + rt.g + rt.b;
-                if (irrad_sum > 0.002) {
+                if (!any(isnan(rt)) && !any(isinf(rt)) && irrad_sum > 0.002) {
                     vec3 full_albedo = clamp(col / max(rt.a, 0.14), vec3(0.0), vec3(1.6));
                     vec3 pt_hdr = full_albedo * rt.rgb;
                     // Soft ACES-like filmic tone map preserving crisp HD textures and bright highlights

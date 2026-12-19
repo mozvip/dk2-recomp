@@ -31,8 +31,8 @@ void main() {
     float inv_d_sigma = 1.0 / max(d0 * 0.08, 0.04);
     int   step_px = int(max(pc.dims.z, 1u));
 
-    vec4  sum  = c0;
-    float wsum = 1.0;
+    vec4  sum  = (any(isnan(c0)) || any(isinf(c0))) ? vec4(0.0) : c0;
+    float wsum = (any(isnan(c0)) || any(isinf(c0))) ? 0.0 : 1.0;
 
     for (int dy = -2; dy <= 2; dy++) {
         for (int dx = -2; dx <= 2; dx++) {
@@ -43,12 +43,18 @@ void main() {
 
             float w_sp = kKernel[abs(dx)] * kKernel[abs(dy)];
             float ndot = max(dot(n0, gq.xyz), 0.0);
-            float w_n  = pow(ndot, 16.0);
+            float n2   = ndot * ndot;
+            float n4   = n2 * n2;
+            float n8   = n4 * n4;
+            float w_n  = n8 * n8;
             float dd   = abs(d0 - gq.w) * inv_d_sigma;
             float w_d  = exp(-dd * dd);
 
+            vec4 cq = imageLoad(u_rt_raw, q);
+            if (any(isnan(cq)) || any(isinf(cq))) continue;
+
             float w = w_sp * w_n * w_d;
-            sum  += imageLoad(u_rt_raw, q) * w;
+            sum  += cq * w;
             wsum += w;
         }
     }
