@@ -228,16 +228,17 @@ void main() {
     vec2 uv = (vec2(pix) + 0.5) / pc.fb_and_rt.zw;
     vec2 fb_uv = (uv - pc.vp_rect.xy) / max(pc.vp_rect.zw, vec2(1e-5));
     uint tri_count = pc.params1.z;
+    bool full_pt   = ((pc.params1.x >> 16u) & 1u) != 0u;
+    float miss_a   = full_pt ? 0.0 : 1.0;
 
     if (fb_uv.x < 0.0 || fb_uv.x > 1.0 || fb_uv.y < 0.0 || fb_uv.y > 1.0 || tri_count == 0u) {
-        imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, miss_a));
         imageStore(u_rt_gbuf, pix, vec4(0.0, 0.0, 0.0, 0.0));
         return;
     }
 
     uint spp         = clamp(pc.params1.x & 0xFFu, 1u, 8u);
     uint max_bounces = clamp((pc.params1.x >> 8u) & 0xFFu, 1u, 4u);
-    bool full_pt     = ((pc.params1.x >> 16u) & 1u) != 0u;
     uint light_count = pc.params1.w & 0xFFFFu;
     float time_sec   = float(pc.params1.w >> 16u) * 0.01;
 
@@ -257,7 +258,7 @@ void main() {
     while (rayQueryProceedEXT(rq)) {}
 
     if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, miss_a));
         imageStore(u_rt_gbuf, pix, vec4(0.0, 0.0, 0.0, 0.0));
         return;
     }

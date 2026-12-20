@@ -7,7 +7,7 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D u_rt_gbuf;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_rt_out;
 
 layout(push_constant) uniform RtDenoisePC {
-    uvec4 dims; // x=rt_w, y=rt_h, z=step_size, w=0
+    uvec4 dims; // x=rt_w, y=rt_h, z=step_size, w=full_pt (1=PT, 0=Hybrid RT)
 } pc;
 
 const float kKernel[3] = float[3](1.0, 0.6667, 0.25);
@@ -20,9 +20,10 @@ void main() {
     vec4 c0 = imageLoad(u_rt_raw,  pix);
     vec4 g0 = imageLoad(u_rt_gbuf, pix);
 
-    // Miss pixels (hit_t == 0) pass straight through
+    // Miss pixels (hit_t == 0) pass straight through (alpha=0 in PT for coverage-invariant upsampling, 1 in Hybrid AO)
     if (g0.w <= 0.0001) {
-        imageStore(u_rt_out, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        float miss_a = (pc.dims.w != 0u) ? 0.0 : 1.0;
+        imageStore(u_rt_out, pix, vec4(0.0, 0.0, 0.0, miss_a));
         return;
     }
 

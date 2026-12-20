@@ -1584,6 +1584,7 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     dpc.dims[0] = g_rt_raw.w;
     dpc.dims[1] = g_rt_raw.h;
     dpc.dims[2] = 1u;
+    dpc.dims[3] = params->full_pt ? 1u : 0u;
     vkCmdPushConstants(cmd, g_pl_denoise, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(cmd, gx, gy, 1);
 
