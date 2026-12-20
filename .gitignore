@@ -1,6 +1,7 @@
 build/
 generated/
 textures/
+models/
 tools/dk2-lifter/target/
 tools/dk2-launcher/target/
 *.log

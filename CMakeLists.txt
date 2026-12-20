@@ -202,3 +202,18 @@ endif()
 if(DK2_DISABLE_BORDER_SCROLL)
     target_compile_definitions(dk2_recomp PRIVATE DK2_DISABLE_BORDER_SCROLL=1)
 endif()
+
+# Standalone 3D model exporter CLI (KMF -> glTF 2.0 .glb)
+add_executable(model-dumper
+    tools/model-dumper/src/main.c
+    tools/model-dumper/src/bf_tex.c
+)
+target_include_directories(model-dumper PRIVATE
+    tools/model-dumper/src
+    ${PNG_INCLUDE_DIRS}
+)
+target_link_libraries(model-dumper PRIVATE
+    ${PNG_LIBRARIES}
+    m
+)
+target_compile_options(model-dumper PRIVATE -O2 -Wall -Wextra)

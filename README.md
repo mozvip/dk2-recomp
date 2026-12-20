@@ -186,3 +186,31 @@ python3 tools/upscale_textures.py --dry-run
 python3 tools/upscale_textures.py --pbr-only
 python3 tools/upscale_textures.py --model RealESRGAN_x4plus.safetensors --target-scale 2 --normal-strength 2.6
 ```
+
+### Exporting 3D Models (`model-dumper`)
+
+`model-dumper` is a standalone CLI tool (built alongside `dk2_recomp` in `build/model-dumper`, or independently via `tools/model-dumper/CMakeLists.txt`) that extracts clean KMF 3D assets from `Data/Meshes.WAD` directly into **glTF 2.0 Binary (`.glb`)** files with embedded PNG textures from `DK2TextureCache/EngineTextures.{dir,dat}` and `Data/EngineTextures/`.
+
+By default, `model-dumper` reads `Data/editor/{Creatures,Doors,Traps,Objects}.kwd` and bakes **all animations for each creature, door, trap, or animated object into a single multi-animation `.glb` file** (e.g. `Stone Knight.glb`, `Imp.glb`, `Horny.glb`, `Wooden Door.glb`, `Chicken.glb`) with deduplicated textures and materials.
+
+```bash
+# Export all bundled creatures/doors/traps/objects + remaining models into models/dump/
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" --out models/dump
+
+# Organize output into creatures/, doors/, traps/, objects/, static/, animated/, groups/
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" --out models/dump --split-dirs
+
+# Export only bundled creatures, or specific creatures by name
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" --only-creatures --out models/creatures
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" "Stone Knight" "Imp" "Horny"
+
+# List all bundled entities and animation counts
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" --list --only-grouped
+
+# Animation & grouping modes:
+#   --anim frames  (default) Per-frame nodes with STEP visibility — plays in all glTF viewers
+#   --anim morph   Single mesh per clip with morph targets & LINEAR interpolation (Shape Keys in Blender)
+#   --anim none    Static frame-0 pose only
+#   --no-group     Export one .glb per raw .kmf clip instead of bundling by entity
+./build/model-dumper --game-dir "/path/to/Dungeon Keeper 2" --anim morph "Stone Knight"
+```
