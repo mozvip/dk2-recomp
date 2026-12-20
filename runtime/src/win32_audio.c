@@ -337,7 +337,8 @@ bool win32_dispatch_audio(CpuState *c, const char *dll, const char *name) {
     if (strcasecmp(dll, "QMIXER.dll") != 0) return false;
 
     if (strcmp(name, "QSWaveMixInitEx") == 0) {
-        if (getenv("DK2_NO_AUDIO")) {
+        const char *no_audio = getenv("DK2_NO_AUDIO");
+        if (no_audio && *no_audio && atoi(no_audio) != 0) {
             stdcall_ret(c, 1, 0);
             return true;
         }
