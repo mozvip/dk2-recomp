@@ -4,7 +4,17 @@
 #include "vk_renderer.h"
 
 #include <SDL.h>
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <strings.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define DK2_UI_MKDIR(p) _mkdir(p)
+#else
+#define DK2_UI_MKDIR(p) mkdir((p), 0755)
+#endif
 
 static SDL_Window *g_sdl_window = NULL;
 static uint32_t    g_wndproc_va = 0;
@@ -855,7 +865,387 @@ static inline void stdcall_ret(CpuState *c, uint32_t nargs, uint32_t retval) {
     c->eax = retval;
 }
 
-static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *out) {
+/* =========================================================================
+ * Persistent Win32 Registry HLE (ADVAPI32)
+ * Stores DK2 campaign progress, player profile, and settings in dk2_registry.ini
+ * while keeping launcher/env-controlled display & path settings synced.
+ * ========================================================================= */
+
+#define REG_HANDLE_BASE 0x00003100u
+#define REG_MAX_HANDLES 256
+
+typedef struct {
+    bool used;
+    char path[512];
+} RegHandle;
+
+typedef struct {
+    char     *key_path;
+    char     *val_name;
+    uint32_t  type;
+    uint8_t  *data;
+    uint32_t  size;
+} RegEntry;
+
+static RegHandle g_reg_handles[REG_MAX_HANDLES];
+static char    **g_reg_keys       = NULL;
+static size_t    g_reg_key_count  = 0;
+static size_t    g_reg_key_cap    = 0;
+static RegEntry *g_reg_vals       = NULL;
+static size_t    g_reg_val_count  = 0;
+static size_t    g_reg_val_cap    = 0;
+static bool      g_reg_loaded     = false;
+static char      g_reg_file_path[1024] = {0};
+
+static void reg_mkdir_p(const char *dir) {
+    if (!dir || !dir[0]) return;
+    char tmp[1024];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return;
+    memcpy(tmp, dir, len + 1);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            if (tmp[0] && !(strlen(tmp) == 2 && tmp[1] == ':')) DK2_UI_MKDIR(tmp);
+            *p = saved;
+        }
+    }
+    DK2_UI_MKDIR(tmp);
+}
+
+static void reg_get_file_path(char *out, size_t cap) {
+    const char *env = getenv("RECOMPLAUNCHER_DATA");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s/dk2_registry.ini", env);
+        return;
+    }
+#ifdef _WIN32
+    env = getenv("APPDATA");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s\\dk2-recomp\\dk2_registry.ini", env);
+        return;
+    }
+#endif
+    env = getenv("XDG_CONFIG_HOME");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s/dk2-recomp/dk2_registry.ini", env);
+        return;
+    }
+    env = getenv("HOME");
+    if (!env || !env[0]) env = getenv("USERPROFILE");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s/.config/dk2-recomp/dk2_registry.ini", env);
+        return;
+    }
+    snprintf(out, cap, "dk2_registry.ini");
+}
+
+static bool reg_str_ends_with_ci(const char *s, const char *suffix) {
+    size_t sl = strlen(s), su = strlen(suffix);
+    if (su > sl) return false;
+    return strcasecmp(s + sl - su, suffix) == 0;
+}
+
+static bool reg_key_add_no_save(const char *path) {
+    if (!path || !path[0]) return false;
+    for (size_t i = 0; i < g_reg_key_count; i++) {
+        if (strcasecmp(g_reg_keys[i], path) == 0) return false;
+    }
+    if (g_reg_key_count == g_reg_key_cap) {
+        size_t ncap = g_reg_key_cap ? g_reg_key_cap * 2 : 32;
+        char **nk = (char **)realloc(g_reg_keys, ncap * sizeof(char *));
+        if (!nk) return false;
+        g_reg_keys = nk;
+        g_reg_key_cap = ncap;
+    }
+    g_reg_keys[g_reg_key_count++] = strdup(path);
+    return true;
+}
+
+static RegEntry *reg_val_find(const char *key_path, const char *val_name) {
+    const char *vn = val_name ? val_name : "";
+    for (size_t i = 0; i < g_reg_val_count; i++) {
+        if (strcasecmp(g_reg_vals[i].key_path, key_path) == 0 &&
+            strcasecmp(g_reg_vals[i].val_name, vn) == 0) {
+            return &g_reg_vals[i];
+        }
+    }
+    return NULL;
+}
+
+static bool reg_val_set_no_save(const char *key_path, const char *val_name,
+                                uint32_t type, const uint8_t *data, uint32_t size) {
+    reg_key_add_no_save(key_path);
+    const char *vn = val_name ? val_name : "";
+    uint32_t store_size = size;
+    if (type == 1u /* REG_SZ */) {
+        /* Guarantee NUL termination for REG_SZ values */
+        if (store_size == 0 || !data || data[store_size - 1] != '\0') {
+            store_size = (data ? size : 0u) + 1u;
+        }
+    }
+    uint8_t *buf = NULL;
+    if (store_size > 0) {
+        buf = (uint8_t *)calloc(1, store_size);
+        if (!buf) return false;
+        if (data && size > 0) memcpy(buf, data, size);
+    }
+    RegEntry *e = reg_val_find(key_path, vn);
+    if (e) {
+        free(e->data);
+        e->type = type;
+        e->data = buf;
+        e->size = store_size;
+        return true;
+    }
+    if (g_reg_val_count == g_reg_val_cap) {
+        size_t ncap = g_reg_val_cap ? g_reg_val_cap * 2 : 64;
+        RegEntry *nv = (RegEntry *)realloc(g_reg_vals, ncap * sizeof(RegEntry));
+        if (!nv) { free(buf); return false; }
+        g_reg_vals = nv;
+        g_reg_val_cap = ncap;
+    }
+    RegEntry *ne = &g_reg_vals[g_reg_val_count++];
+    ne->key_path = strdup(key_path);
+    ne->val_name = strdup(vn);
+    ne->type     = type;
+    ne->data     = buf;
+    ne->size     = store_size;
+    return true;
+}
+
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static void reg_store_save(void) {
+    if (!g_reg_file_path[0]) reg_get_file_path(g_reg_file_path, sizeof(g_reg_file_path));
+    /* Ensure parent directory exists */
+    const char *sep = strrchr(g_reg_file_path, '/');
+    const char *bsep = strrchr(g_reg_file_path, '\\');
+    if (bsep && (!sep || bsep > sep)) sep = bsep;
+    if (sep && sep > g_reg_file_path) {
+        char dir[1024];
+        size_t dl = (size_t)(sep - g_reg_file_path);
+        if (dl < sizeof(dir)) {
+            memcpy(dir, g_reg_file_path, dl);
+            dir[dl] = '\0';
+            reg_mkdir_p(dir);
+        }
+    }
+
+    char tmp_path[1100];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_reg_file_path);
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) return;
+
+    for (size_t k = 0; k < g_reg_key_count; k++) {
+        fprintf(f, "[%s]\n", g_reg_keys[k]);
+        for (size_t i = 0; i < g_reg_val_count; i++) {
+            const RegEntry *e = &g_reg_vals[i];
+            if (strcasecmp(e->key_path, g_reg_keys[k]) != 0) continue;
+            const char *vname = e->val_name[0] ? e->val_name : "@";
+            if (e->type == 4u /* REG_DWORD */ && e->size == 4u && e->data) {
+                uint32_t dw = (uint32_t)e->data[0] | ((uint32_t)e->data[1] << 8) |
+                              ((uint32_t)e->data[2] << 16) | ((uint32_t)e->data[3] << 24);
+                fprintf(f, "%s=dword:%08x\n", vname, dw);
+            } else if (e->type == 1u /* REG_SZ */) {
+                fprintf(f, "%s=sz:", vname);
+                if (e->data) {
+                    for (uint32_t b = 0; b < e->size && e->data[b] != '\0'; b++) {
+                        uint8_t ch = e->data[b];
+                        if (ch == '\\') fputs("\\\\", f);
+                        else if (ch == '\n') fputs("\\n", f);
+                        else if (ch == '\r') fputs("\\r", f);
+                        else fputc((int)ch, f);
+                    }
+                }
+                fputc('\n', f);
+            } else {
+                fprintf(f, "%s=hex(%u):", vname, e->type);
+                for (uint32_t b = 0; b < e->size; b++) {
+                    fprintf(f, "%02x", e->data ? e->data[b] : 0u);
+                }
+                fputc('\n', f);
+            }
+        }
+        fputc('\n', f);
+    }
+    fflush(f);
+    fclose(f);
+#ifdef _WIN32
+    remove(g_reg_file_path);
+#endif
+    rename(tmp_path, g_reg_file_path);
+}
+
+static void reg_store_init(void) {
+    if (g_reg_loaded) return;
+    g_reg_loaded = true;
+    reg_get_file_path(g_reg_file_path, sizeof(g_reg_file_path));
+
+    FILE *f = fopen(g_reg_file_path, "rb");
+    if (!f) return;
+
+    char cur_key[512] = {0};
+    char line[8192];
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0 || line[0] == ';' || line[0] == '#') continue;
+        if (line[0] == '[' && line[len - 1] == ']') {
+            line[len - 1] = '\0';
+            snprintf(cur_key, sizeof(cur_key), "%s", line + 1);
+            reg_key_add_no_save(cur_key);
+            continue;
+        }
+        if (!cur_key[0]) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *vname = (strcmp(line, "@") == 0) ? "" : line;
+        const char *rhs = eq + 1;
+
+        if (strncmp(rhs, "dword:", 6) == 0) {
+            uint32_t dw = (uint32_t)strtoul(rhs + 6, NULL, 16);
+            uint8_t b[4] = {
+                (uint8_t)(dw & 0xFFu), (uint8_t)((dw >> 8) & 0xFFu),
+                (uint8_t)((dw >> 16) & 0xFFu), (uint8_t)((dw >> 24) & 0xFFu)
+            };
+            reg_val_set_no_save(cur_key, vname, 4u, b, 4u);
+        } else if (strncmp(rhs, "sz:", 3) == 0) {
+            const char *s = rhs + 3;
+            char dec[4096];
+            size_t di = 0;
+            for (; *s && di + 1 < sizeof(dec); s++) {
+                if (*s == '\\' && s[1]) {
+                    s++;
+                    if (*s == 'n') dec[di++] = '\n';
+                    else if (*s == 'r') dec[di++] = '\r';
+                    else dec[di++] = *s;
+                } else {
+                    dec[di++] = *s;
+                }
+            }
+            dec[di] = '\0';
+            reg_val_set_no_save(cur_key, vname, 1u, (const uint8_t *)dec, (uint32_t)(di + 1));
+        } else if (strncmp(rhs, "hex(", 4) == 0) {
+            char *rp = strchr(rhs + 4, ')');
+            if (rp && rp[1] == ':') {
+                uint32_t typ = (uint32_t)strtoul(rhs + 4, NULL, 10);
+                const char *hex = rp + 2;
+                size_t hlen = strlen(hex);
+                uint32_t blen = (uint32_t)(hlen / 2);
+                uint8_t *buf = blen ? (uint8_t *)malloc(blen) : NULL;
+                if (!blen || buf) {
+                    for (uint32_t i = 0; i < blen; i++) {
+                        int hi = hex_nibble(hex[i * 2]);
+                        int lo = hex_nibble(hex[i * 2 + 1]);
+                        buf[i] = (uint8_t)(((hi >= 0 ? hi : 0) << 4) | (lo >= 0 ? lo : 0));
+                    }
+                    reg_val_set_no_save(cur_key, vname, typ, buf, blen);
+                    free(buf);
+                }
+            }
+        }
+    }
+    fclose(f);
+    printf("[win32-reg] Loaded %zu registry value(s) across %zu key(s) from '%s'\n",
+           g_reg_val_count, g_reg_key_count, g_reg_file_path);
+}
+
+static const char *reg_resolve_handle_path(uint32_t hkey) {
+    if (hkey == 0x80000000u) return "HKCR";
+    if (hkey == 0x80000001u) return "HKCU";
+    if (hkey == 0x80000002u) return "HKLM";
+    if (hkey == 0x80000003u) return "HKU";
+    if (hkey >= REG_HANDLE_BASE && hkey < REG_HANDLE_BASE + REG_MAX_HANDLES) {
+        RegHandle *rh = &g_reg_handles[hkey - REG_HANDLE_BASE];
+        if (rh->used) return rh->path;
+    }
+    return "HKCU";
+}
+
+static void reg_build_full_path(uint32_t parent_hkey, const char *subkey, char *out, size_t cap) {
+    const char *base = reg_resolve_handle_path(parent_hkey);
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", base);
+    if (subkey && subkey[0]) {
+        const char *p = subkey;
+        while (*p == '\\' || *p == '/') p++;
+        if (*p) {
+            size_t cur = strlen(tmp);
+            if (cur + 1 < sizeof(tmp)) tmp[cur++] = '\\';
+            bool prev_sep = true;
+            for (; *p && cur + 1 < sizeof(tmp); p++) {
+                char ch = (*p == '/') ? '\\' : *p;
+                if (ch == '\\') {
+                    if (!prev_sep) tmp[cur++] = '\\';
+                    prev_sep = true;
+                } else {
+                    tmp[cur++] = ch;
+                    prev_sep = false;
+                }
+            }
+            while (cur > 0 && tmp[cur - 1] == '\\') cur--;
+            tmp[cur] = '\0';
+        }
+    }
+    snprintf(out, cap, "%s", tmp);
+}
+
+static bool reg_is_builtin_key(const char *full_path) {
+    static const char *kBuiltins[] = {
+        "SOFTWARE",
+        "SOFTWARE\\Bullfrog Productions Ltd",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration\\Video",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration\\Game",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration\\Player",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration\\Sound",
+        "SOFTWARE\\Bullfrog Productions Ltd\\Dungeon Keeper II\\Configuration\\Default",
+    };
+    const char *rel = strchr(full_path, '\\');
+    if (!rel) return true; /* Root hive (HKCU / HKLM) */
+    rel++;
+    for (size_t i = 0; i < sizeof(kBuiltins) / sizeof(kBuiltins[0]); i++) {
+        if (strcasecmp(rel, kBuiltins[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool reg_key_exists(const char *full_path) {
+    if (reg_is_builtin_key(full_path)) return true;
+    size_t flen = strlen(full_path);
+    for (size_t i = 0; i < g_reg_key_count; i++) {
+        if (strcasecmp(g_reg_keys[i], full_path) == 0) return true;
+        /* Also treat any ancestor of an existing persisted key as existing */
+        if (strncasecmp(g_reg_keys[i], full_path, flen) == 0 && g_reg_keys[i][flen] == '\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t reg_alloc_handle(const char *full_path) {
+    for (uint32_t i = 0; i < REG_MAX_HANDLES; i++) {
+        if (!g_reg_handles[i].used) {
+            g_reg_handles[i].used = true;
+            snprintf(g_reg_handles[i].path, sizeof(g_reg_handles[i].path), "%s", full_path);
+            return REG_HANDLE_BASE + i;
+        }
+    }
+    return 0;
+}
+
+/* Forced runtime overrides (synced with launcher / env vars like DK2_RES and Enhanced Water) */
+static bool lookup_dk2_reg_forced_dword(const char *val_name, uint32_t *out) {
     static uint32_t s_res_w = 0, s_res_h = 0, s_mode_type = 3;
     if (s_res_w == 0) {
         s_res_w = 1024; s_res_h = 768; s_mode_type = 3;
@@ -873,15 +1263,6 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
             }
         }
     }
-    if (strcasecmp(val_name, "Version Number") == 0) {
-        if (hkey == 0x00003002u) { *out = 4;  return true; } /* Configuration\Video */
-        if (hkey == 0x00003003u) { *out = 1;  return true; } /* Configuration\Game */
-        if (hkey == 0x00003004u) { *out = 11; return true; } /* Configuration\Player */
-        if (hkey == 0x00003005u) { *out = 11; return true; } /* Configuration */
-        if (hkey == 0x00003006u) { *out = 2;  return true; } /* Configuration\Sound */
-        *out = 170; return true;
-    }
-    if (strcasecmp(val_name, "language") == 0)                        { *out = 9;           return true; }
     if (strcasecmp(val_name, "Screen Width") == 0)                    { *out = s_res_w;     return true; }
     if (strcasecmp(val_name, "Screen Height") == 0)                   { *out = s_res_h;     return true; }
     if (strcasecmp(val_name, "Screen Mode Type") == 0)                { *out = s_mode_type; return true; }
@@ -892,12 +1273,6 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
     if (strcasecmp(val_name, "Res 1024*768 Enabled") == 0)            { *out = 1;           return true; }
     if (strcasecmp(val_name, "Res 1280*1024 Enable") == 0)            { *out = 1;           return true; }
     if (strcasecmp(val_name, "Res 1600*1200 Enable") == 0)            { *out = 1;           return true; }
-    if (strcasecmp(val_name, "High Res Textures") == 0)               { *out = 1;           return true; }
-    if (strcasecmp(val_name, "Texture Reduction Level") == 0)         { *out = 0;           return true; }
-    if (strcasecmp(val_name, "PMesh Reduction Level") == 0)           { *out = 0;           return true; }
-    if (strcasecmp(val_name, "HighWalls") == 0)                       { *out = 1;           return true; }
-    if (strcasecmp(val_name, "Torture Details") == 0)                 { *out = 1;           return true; }
-    if (strcasecmp(val_name, "Cheap Lighting") == 0)                  { *out = 0;           return true; }
     if (strcasecmp(val_name, "Sine Wave Water") == 0) {
         recomp_config_init();
         bool vk_water = vk_renderer_is_enabled() &&
@@ -906,6 +1281,34 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
         *out = vk_water ? 0 : 1;
         return true;
     }
+    if (strcasecmp(val_name, "GUID Index") == 0)                      { *out = 0;           return true; }
+    if (strcasecmp(val_name, "GUID Index Verified Working") == 0)     { *out = 1;           return true; }
+    if (strcasecmp(val_name, "GUID Index Is Default") == 0)           { *out = 1;           return true; }
+    if (strcasecmp(val_name, "Engine Id") == 0)                       { *out = 4;           return true; }
+    if (strcasecmp(val_name, "ScrollSpeed") == 0) {
+        const char *ss = getenv("DK2_SCROLL_SPEED");
+        if (ss && atoi(ss) > 0) { *out = (uint32_t)atoi(ss); return true; }
+    }
+    return false;
+}
+
+/* Fallback defaults for DK2 registry values not yet saved to dk2_registry.ini */
+static bool lookup_dk2_reg_default_dword(const char *key_path, const char *val_name, uint32_t *out) {
+    if (strcasecmp(val_name, "Version Number") == 0) {
+        if (reg_str_ends_with_ci(key_path, "\\Video"))         { *out = 4;  return true; }
+        if (reg_str_ends_with_ci(key_path, "\\Game"))          { *out = 1;  return true; }
+        if (reg_str_ends_with_ci(key_path, "\\Player"))        { *out = 11; return true; }
+        if (reg_str_ends_with_ci(key_path, "\\Configuration")) { *out = 11; return true; }
+        if (reg_str_ends_with_ci(key_path, "\\Sound"))         { *out = 2;  return true; }
+        *out = 170; return true;
+    }
+    if (strcasecmp(val_name, "language") == 0)                        { *out = 9;           return true; }
+    if (strcasecmp(val_name, "High Res Textures") == 0)               { *out = 1;           return true; }
+    if (strcasecmp(val_name, "Texture Reduction Level") == 0)         { *out = 0;           return true; }
+    if (strcasecmp(val_name, "PMesh Reduction Level") == 0)           { *out = 0;           return true; }
+    if (strcasecmp(val_name, "HighWalls") == 0)                       { *out = 1;           return true; }
+    if (strcasecmp(val_name, "Torture Details") == 0)                 { *out = 1;           return true; }
+    if (strcasecmp(val_name, "Cheap Lighting") == 0)                  { *out = 0;           return true; }
     if (strcasecmp(val_name, "Translucent Water") == 0)               { *out = 1;           return true; }
     if (strcasecmp(val_name, "EnvironmentMapping") == 0)              { *out = 1;           return true; }
     if (strcasecmp(val_name, "Shadow Level") == 0)                    { *out = 4;           return true; }
@@ -915,10 +1318,6 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
     if (strcasecmp(val_name, "Should Draw Opt Background Alpha") == 0){ *out = 0;           return true; }
     if (strcasecmp(val_name, "Solid Blueprints") == 0)                { *out = 1;           return true; }
     if (strcasecmp(val_name, "Machine Spec Level") == 0)              { *out = 5;           return true; }
-    if (strcasecmp(val_name, "GUID Index") == 0)                      { *out = 0;           return true; }
-    if (strcasecmp(val_name, "GUID Index Verified Working") == 0)     { *out = 1;           return true; }
-    if (strcasecmp(val_name, "GUID Index Is Default") == 0)           { *out = 1;           return true; }
-    if (strcasecmp(val_name, "Engine Id") == 0)                       { *out = 4;           return true; }
     if (strcasecmp(val_name, "MasterVolume") == 0)                    { *out = 100;         return true; }
     if (strcasecmp(val_name, "MasterBalance") == 0)                   { *out = 0;           return true; }
     if (strcasecmp(val_name, "Headphones") == 0)                      { *out = 0;           return true; }
@@ -936,30 +1335,71 @@ static bool lookup_dk2_reg_dword(uint32_t hkey, const char *val_name, uint32_t *
     if (strcasecmp(val_name, "Sound") == 0)                           { *out = 1;           return true; }
     if (strcasecmp(val_name, "Invert Mouse") == 0)                    { *out = 0;           return true; }
     if (strcasecmp(val_name, "Mouse Sensitivity") == 0)               { *out = 2;           return true; }
-    if (strcasecmp(val_name, "ScrollSpeed") == 0) {
-        const char *ss = getenv("DK2_SCROLL_SPEED");
-        *out = (ss && atoi(ss) > 0) ? (uint32_t)atoi(ss) : 3u;
-        return true;
-    }
+    if (strcasecmp(val_name, "ScrollSpeed") == 0)                     { *out = 3;           return true; }
     if (strcasecmp(val_name, "Version Number Major") == 0)            { *out = 1;           return true; }
     if (strcasecmp(val_name, "Version Number Minor") == 0)            { *out = 7;           return true; }
     return false;
 }
 
+static uint32_t reg_write_query_result(CpuState *c, uint32_t type_va, uint32_t data_va, uint32_t len_va,
+                                       uint32_t type, const uint8_t *data, uint32_t size) {
+    if (type_va && (uint64_t)type_va + 4u <= c->mem_size) {
+        mem_w32(c, type_va, type);
+    }
+    if (data_va == 0) {
+        if (len_va && (uint64_t)len_va + 4u <= c->mem_size) mem_w32(c, len_va, size);
+        return 0; /* ERROR_SUCCESS */
+    }
+    if (len_va && (uint64_t)len_va + 4u <= c->mem_size) {
+        uint32_t cap = mem_r32(c, len_va);
+        mem_w32(c, len_va, size);
+        if (cap < size) {
+            return 234; /* ERROR_MORE_DATA */
+        }
+    }
+    if (size > 0 && data && (uint64_t)data_va + size <= c->mem_size) {
+        memcpy(c->mem + data_va, data, size);
+    }
+    return 0; /* ERROR_SUCCESS */
+}
+
 bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
     /* ADVAPI32 Registry HLE */
     if (strcasecmp(dll, "ADVAPI32.dll") == 0) {
-        if (strcmp(name, "RegOpenKeyExA") == 0 || strcmp(name, "RegCreateKeyExA") == 0) {
+        reg_store_init();
+
+        if (strcmp(name, "RegCreateKeyExA") == 0) {
+            uint32_t parent_h = stdcall_arg(c, 0);
             const char *subkey = guest_cstr(c, stdcall_arg(c, 1));
-            uint32_t out_h = (strcmp(name, "RegOpenKeyExA") == 0) ? stdcall_arg(c, 4) : stdcall_arg(c, 7);
-            uint32_t h = 0x00003001u;
-            if (strstr(subkey, "Video") || strstr(subkey, "video"))               h = 0x00003002u;
-            else if (strstr(subkey, "Game") || strstr(subkey, "game"))            h = 0x00003003u;
-            else if (strstr(subkey, "Player") || strstr(subkey, "player"))        h = 0x00003004u;
-            else if (strstr(subkey, "Sound") || strstr(subkey, "sound"))          h = 0x00003006u;
-            else if (strstr(subkey, "Configuration") || strstr(subkey, "config")) h = 0x00003005u;
-            if (out_h) mem_w32(c, out_h, h);
-            stdcall_ret(c, (strcmp(name, "RegOpenKeyExA") == 0) ? 5 : 9, 0 /* ERROR_SUCCESS */);
+            uint32_t out_h    = stdcall_arg(c, 7);
+            uint32_t disp_va  = stdcall_arg(c, 8);
+            char full_path[512];
+            reg_build_full_path(parent_h, subkey, full_path, sizeof(full_path));
+            bool existed = reg_key_exists(full_path);
+            bool added   = reg_key_add_no_save(full_path);
+            if (added) reg_store_save();
+            uint32_t h = reg_alloc_handle(full_path);
+            if (out_h && (uint64_t)out_h + 4u <= c->mem_size) mem_w32(c, out_h, h);
+            if (disp_va && (uint64_t)disp_va + 4u <= c->mem_size) mem_w32(c, disp_va, existed ? 2u : 1u);
+            stdcall_ret(c, 9, h ? 0u : 8u);
+            return true;
+        }
+        if (strcmp(name, "RegOpenKeyExA") == 0 || strcmp(name, "RegOpenKeyA") == 0) {
+            bool is_ex = (strcmp(name, "RegOpenKeyExA") == 0);
+            uint32_t parent_h = stdcall_arg(c, 0);
+            const char *subkey = guest_cstr(c, stdcall_arg(c, 1));
+            uint32_t out_h = is_ex ? stdcall_arg(c, 4) : stdcall_arg(c, 2);
+            uint32_t nargs = is_ex ? 5u : 3u;
+            char full_path[512];
+            reg_build_full_path(parent_h, subkey, full_path, sizeof(full_path));
+            if (!reg_key_exists(full_path)) {
+                if (out_h && (uint64_t)out_h + 4u <= c->mem_size) mem_w32(c, out_h, 0);
+                stdcall_ret(c, nargs, 2u /* ERROR_FILE_NOT_FOUND */);
+                return true;
+            }
+            uint32_t h = reg_alloc_handle(full_path);
+            if (out_h && (uint64_t)out_h + 4u <= c->mem_size) mem_w32(c, out_h, h);
+            stdcall_ret(c, nargs, h ? 0u : 8u);
             return true;
         }
         if (strcmp(name, "RegQueryValueExA") == 0) {
@@ -968,35 +1408,80 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
             uint32_t type_va  = stdcall_arg(c, 3);
             uint32_t data_va  = stdcall_arg(c, 4);
             uint32_t len_va   = stdcall_arg(c, 5);
-            uint32_t dw = 0;
-            if (lookup_dk2_reg_dword(hkey, vname, &dw)) {
-                if (type_va) mem_w32(c, type_va, 4 /* REG_DWORD */);
-                if (data_va) mem_w32(c, data_va, dw);
-                if (len_va)  mem_w32(c, len_va, 4);
-                stdcall_ret(c, 6, 0);
-                return true;
-            }
+            const char *key_path = reg_resolve_handle_path(hkey);
+
+            /* 1. Forced runtime paths & launcher-controlled display overrides */
             if (strcasecmp(vname, "Executable") == 0 || strcasecmp(vname, "CD Path") == 0 ||
                 strcasecmp(vname, "Data Path") == 0 || strcasecmp(vname, "Path") == 0 ||
                 strcasecmp(vname, "Installed Path") == 0) {
                 const char *p = "C:\\DKII\\";
-                uint32_t sz = (uint32_t)strlen(p) + 1;
-                if (type_va) mem_w32(c, type_va, 1 /* REG_SZ */);
-                if (data_va && data_va + sz <= c->mem_size) memcpy(c->mem + data_va, p, sz);
-                if (len_va)  mem_w32(c, len_va, sz);
-                printf("[win32-reg] RegQueryValueExA('%s') -> '%s'\n", vname, p);
-                stdcall_ret(c, 6, 0);
+                uint32_t rc = reg_write_query_result(c, type_va, data_va, len_va,
+                                                     1u /* REG_SZ */, (const uint8_t *)p,
+                                                     (uint32_t)strlen(p) + 1u);
+                stdcall_ret(c, 6, rc);
                 return true;
             }
-            printf("[win32-reg] RegQueryValueExA(0x%x, '%s') -> NOT_FOUND\n", hkey, vname);
-            stdcall_ret(c, 6, 2 /* ERROR_FILE_NOT_FOUND */);
+            uint32_t dw = 0;
+            if (lookup_dk2_reg_forced_dword(vname, &dw)) {
+                uint8_t b[4] = {
+                    (uint8_t)(dw & 0xFFu), (uint8_t)((dw >> 8) & 0xFFu),
+                    (uint8_t)((dw >> 16) & 0xFFu), (uint8_t)((dw >> 24) & 0xFFu)
+                };
+                uint32_t rc = reg_write_query_result(c, type_va, data_va, len_va, 4u /* REG_DWORD */, b, 4u);
+                stdcall_ret(c, 6, rc);
+                return true;
+            }
+
+            /* 2. Persisted registry values (campaign progress, player profile, saved settings) */
+            RegEntry *saved = reg_val_find(key_path, vname);
+            if (saved) {
+                uint32_t rc = reg_write_query_result(c, type_va, data_va, len_va,
+                                                     saved->type, saved->data, saved->size);
+                stdcall_ret(c, 6, rc);
+                return true;
+            }
+
+            /* 3. Built-in DK2 defaults */
+            if (lookup_dk2_reg_default_dword(key_path, vname, &dw)) {
+                uint8_t b[4] = {
+                    (uint8_t)(dw & 0xFFu), (uint8_t)((dw >> 8) & 0xFFu),
+                    (uint8_t)((dw >> 16) & 0xFFu), (uint8_t)((dw >> 24) & 0xFFu)
+                };
+                uint32_t rc = reg_write_query_result(c, type_va, data_va, len_va, 4u /* REG_DWORD */, b, 4u);
+                stdcall_ret(c, 6, rc);
+                return true;
+            }
+
+            stdcall_ret(c, 6, 2u /* ERROR_FILE_NOT_FOUND */);
             return true;
         }
         if (strcmp(name, "RegSetValueExA") == 0) {
-            stdcall_ret(c, 6, 0);
+            uint32_t hkey     = stdcall_arg(c, 0);
+            const char *vname = guest_cstr(c, stdcall_arg(c, 1));
+            uint32_t dw_type  = stdcall_arg(c, 3);
+            uint32_t data_va  = stdcall_arg(c, 4);
+            uint32_t cb_data  = stdcall_arg(c, 5);
+            const char *key_path = reg_resolve_handle_path(hkey);
+            const uint8_t *src = (data_va && (uint64_t)data_va + cb_data <= c->mem_size)
+                                 ? (c->mem + data_va) : NULL;
+            if (reg_val_set_no_save(key_path, vname, dw_type, src, src ? cb_data : 0u)) {
+                reg_store_save();
+                if (dw_type == 4u && src && cb_data >= 4u) {
+                    uint32_t dw = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+                                  ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+                    printf("[win32-reg] Set [%s] '%s' = dword:%u\n", key_path, vname, dw);
+                } else {
+                    printf("[win32-reg] Set [%s] '%s' (type=%u, %u bytes)\n", key_path, vname, dw_type, cb_data);
+                }
+            }
+            stdcall_ret(c, 6, 0 /* ERROR_SUCCESS */);
             return true;
         }
         if (strcmp(name, "RegCloseKey") == 0) {
+            uint32_t hkey = stdcall_arg(c, 0);
+            if (hkey >= REG_HANDLE_BASE && hkey < REG_HANDLE_BASE + REG_MAX_HANDLES) {
+                g_reg_handles[hkey - REG_HANDLE_BASE].used = false;
+            }
             stdcall_ret(c, 1, 0);
             return true;
         }

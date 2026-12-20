@@ -2,12 +2,59 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#define DK2_MKDIR(p) _mkdir(p)
+#define DK2_RMDIR(p) _rmdir(p)
+#else
+#define DK2_MKDIR(p) mkdir((p), 0755)
+#define DK2_RMDIR(p) rmdir(p)
+#endif
+
+static bool mkdir_p_host(const char *dir) {
+    if (!dir || !dir[0]) return false;
+    char tmp[1024];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return false;
+    memcpy(tmp, dir, len + 1);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        tmp[--len] = '\0';
+    }
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            if (tmp[0] && !(strlen(tmp) == 2 && tmp[1] == ':')) {
+                DK2_MKDIR(tmp);
+            }
+            *p = saved;
+        }
+    }
+    if (DK2_MKDIR(tmp) == 0 || errno == EEXIST) return true;
+    struct stat st;
+    return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static void ensure_parent_dir_host(const char *file_path) {
+    if (!file_path) return;
+    const char *sep = strrchr(file_path, '/');
+    const char *bsep = strrchr(file_path, '\\');
+    if (bsep && (!sep || bsep > sep)) sep = bsep;
+    if (!sep || sep == file_path) return;
+    size_t dlen = (size_t)(sep - file_path);
+    if (dlen >= 1024) return;
+    char dir[1024];
+    memcpy(dir, file_path, dlen);
+    dir[dlen] = '\0';
+    mkdir_p_host(dir);
+}
 
 static void dk2_localtime(const time_t *t, struct tm *out) {
 #ifdef _WIN32
@@ -805,11 +852,37 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         return true;
     }
     if (strcmp(name, "CreateDirectoryA") == 0) {
-        stdcall_ret(c, 2, 1);
+        const char *win_path = guest_cstr(c, stdcall_arg(c, 0));
+        char host_path[1024];
+        resolve_guest_path(win_path, host_path, sizeof(host_path));
+        struct stat st;
+        if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            g_last_error = 183; /* ERROR_ALREADY_EXISTS */
+            stdcall_ret(c, 2, 0);
+            return true;
+        }
+        if (mkdir_p_host(host_path)) {
+            printf("[win32-fs] CreateDirectoryA('%s') -> OK (%s)\n", win_path, host_path);
+            g_last_error = 0;
+            stdcall_ret(c, 2, 1);
+        } else {
+            printf("[win32-fs] CreateDirectoryA('%s') -> FAILED (%s)\n", win_path, host_path);
+            g_last_error = 3; /* ERROR_PATH_NOT_FOUND */
+            stdcall_ret(c, 2, 0);
+        }
         return true;
     }
     if (strcmp(name, "RemoveDirectoryA") == 0) {
-        stdcall_ret(c, 1, 1);
+        const char *win_path = guest_cstr(c, stdcall_arg(c, 0));
+        char host_path[1024];
+        resolve_guest_path(win_path, host_path, sizeof(host_path));
+        if (DK2_RMDIR(host_path) == 0) {
+            g_last_error = 0;
+            stdcall_ret(c, 1, 1);
+        } else {
+            g_last_error = 2;
+            stdcall_ret(c, 1, 0);
+        }
         return true;
     }
     if (strcmp(name, "InterlockedExchange") == 0) {
@@ -928,16 +1001,54 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         uint32_t disp   = stdcall_arg(c, 4);
         char host_path[1024];
         resolve_guest_path(win_path, host_path, sizeof(host_path));
-        const char *mode = "rb";
-        if (access & 0x40000000u) {
-            mode = (disp == 2 /* CREATE_ALWAYS */) ? "wb+" : "rb+";
-        }
-        FILE *f = fopen(host_path, mode);
-        if (!f && (access & 0x40000000u)) {
+        bool want_write = (access & (0x40000000u /* GENERIC_WRITE */ |
+                                     0x10000000u /* GENERIC_ALL */ |
+                                     0x00000002u /* FILE_WRITE_DATA */)) != 0;
+        struct stat st;
+        bool exists = (stat(host_path, &st) == 0 && !S_ISDIR(st.st_mode));
+        FILE *f = NULL;
+        uint32_t ok_err = 0;
+
+        if (disp == 1u /* CREATE_NEW */) {
+            if (exists) {
+                g_last_error = 80; /* ERROR_FILE_EXISTS */
+                stdcall_ret(c, 7, 0xFFFFFFFFu);
+                return true;
+            }
+            ensure_parent_dir_host(host_path);
             f = fopen(host_path, "wb+");
+        } else if (disp == 2u /* CREATE_ALWAYS */) {
+            ensure_parent_dir_host(host_path);
+            f = fopen(host_path, "wb+");
+            if (exists) ok_err = 183; /* ERROR_ALREADY_EXISTS */
+        } else if (disp == 4u /* OPEN_ALWAYS */) {
+            if (exists) {
+                f = fopen(host_path, want_write ? "rb+" : "rb");
+                ok_err = 183; /* ERROR_ALREADY_EXISTS */
+            } else {
+                ensure_parent_dir_host(host_path);
+                f = fopen(host_path, "wb+");
+            }
+        } else if (disp == 5u /* TRUNCATE_EXISTING */) {
+            if (!exists) {
+                g_last_error = 2; /* ERROR_FILE_NOT_FOUND */
+                stdcall_ret(c, 7, 0xFFFFFFFFu);
+                return true;
+            }
+            f = fopen(host_path, "wb+");
+        } else {
+            /* OPEN_EXISTING (3) or default */
+            if (!exists) {
+                printf("[win32-fs] CreateFileA('%s') -> NOT_FOUND (host='%s')\n", win_path, host_path);
+                g_last_error = 2; /* ERROR_FILE_NOT_FOUND */
+                stdcall_ret(c, 7, 0xFFFFFFFFu);
+                return true;
+            }
+            f = fopen(host_path, want_write ? "rb+" : "rb");
         }
+
         if (!f) {
-            printf("[win32-fs] CreateFileA('%s') -> NOT_FOUND (host='%s')\n", win_path, host_path);
+            printf("[win32-fs] CreateFileA('%s', disp=%u) -> FAILED (host='%s')\n", win_path, disp, host_path);
             g_last_error = 2; /* ERROR_FILE_NOT_FOUND */
             stdcall_ret(c, 7, 0xFFFFFFFFu);
             return true;
@@ -945,7 +1056,8 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         for (uint32_t i = 0; i < MAX_OPEN_FILES; i++) {
             if (!g_open_files[i]) {
                 g_open_files[i] = f;
-                printf("[win32-fs] CreateFileA('%s') -> handle 0x%x\n", win_path, FILE_HANDLE_BASE + i);
+                g_last_error = ok_err;
+                printf("[win32-fs] CreateFileA('%s', disp=%u) -> handle 0x%x\n", win_path, disp, FILE_HANDLE_BASE + i);
                 stdcall_ret(c, 7, FILE_HANDLE_BASE + i);
                 return true;
             }
@@ -980,8 +1092,18 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             size_t put = fwrite(c->mem + buf, 1, n, g_open_files[h - FILE_HANDLE_BASE]);
             fflush(g_open_files[h - FILE_HANDLE_BASE]);
             if (n > 0 && n < 256) {
-                printf("[dk2-log] %.*s", (int)n, (const char *)(c->mem + buf));
-                if (c->mem[buf + n - 1] != '\n') printf("\n");
+                bool is_text = true;
+                for (uint32_t k = 0; k < n; k++) {
+                    uint8_t ch = c->mem[buf + k];
+                    if (ch != '\n' && ch != '\r' && ch != '\t' && (ch < 0x20u || ch > 0x7Eu)) {
+                        is_text = false;
+                        break;
+                    }
+                }
+                if (is_text) {
+                    printf("[dk2-log] %.*s", (int)n, (const char *)(c->mem + buf));
+                    if (c->mem[buf + n - 1] != '\n') printf("\n");
+                }
             }
             if (out_written) mem_w32(c, out_written, (uint32_t)put);
             stdcall_ret(c, 5, 1);
