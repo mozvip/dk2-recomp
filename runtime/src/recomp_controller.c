@@ -1,4 +1,5 @@
 #include "recomp_controller.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 #include "win32_hle.h"
 
@@ -225,7 +226,7 @@ static void open_controller_device(int joy_index) {
 
     SDL_GameController *ctrl = SDL_GameControllerOpen(joy_index);
     if (!ctrl) {
-        fprintf(stderr, "[controller] Failed to open gamepad #%d: %s\n", joy_index, SDL_GetError());
+        LOG_WARN("controller", "Failed to open gamepad #%d: %s", joy_index, SDL_GetError());
         return;
     }
 
@@ -239,16 +240,16 @@ static void open_controller_device(int joy_index) {
     }
 
     const char *name = SDL_GameControllerName(ctrl);
-    printf("[controller] Connected [%s]: %s (id=%d)\n",
-           controller_type_string(ctrl), name ? name : "Unknown Controller", (int)id);
+    LOG_INFO("controller", "Connected [%s]: %s (id=%d)",
+             controller_type_string(ctrl), name ? name : "Unknown Controller", (int)id);
 }
 
 static void close_controller_by_id(SDL_JoystickID id) {
     for (int i = 0; i < MAX_CONTROLLERS; i++) {
         if (g_pads[i].ctrl && g_pads[i].instance_id == id) {
             const char *name = SDL_GameControllerName(g_pads[i].ctrl);
-            printf("[controller] Disconnected: %s (id=%d)\n",
-                   name ? name : "Unknown Controller", (int)id);
+            LOG_INFO("controller", "Disconnected: %s (id=%d)",
+                     name ? name : "Unknown Controller", (int)id);
             if (g_active_slot == i) {
                 release_all_virtual_inputs();
                 g_back_down = false;
@@ -313,7 +314,7 @@ void recomp_controller_init(void) {
 
     if ((SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) == 0) {
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
-            fprintf(stderr, "[controller] SDL_InitSubSystem(GAMECONTROLLER) failed: %s\n", SDL_GetError());
+            LOG_WARN("controller", "SDL_InitSubSystem(GAMECONTROLLER) failed: %s", SDL_GetError());
             return;
         }
     }

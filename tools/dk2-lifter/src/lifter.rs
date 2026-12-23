@@ -62,7 +62,7 @@ pub fn lift_function(
             "            if (__max_z > __min_z && __zoom_scale > 1.0) {\n",
             "                int32_t __new_max = (int32_t)((double)__max_z * __zoom_scale);\n",
             "                mem_w32(c, __dst + 0x7cu, (uint32_t)__new_max);\n",
-            "                fprintf(stderr, \"[recomp-cam] mode=%u zoom=[%d..%d] -> max=%d (x%.2f, spec=%u)\\n\",\n",
+            "                LOG_DEBUG(\"recomp-cam\", \"mode=%u zoom=[%d..%d] -> max=%d (x%.2f, spec=%u)\",\n",
             "                        (unsigned)__mode, __min_z, __max_z, __new_max, __zoom_scale,\n",
             "                        mem_r32(c, 0x00759aecu));\n",
             "            }\n",

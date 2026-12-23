@@ -115,6 +115,7 @@ endif()
 
 add_executable(dk2_recomp
     runtime/src/main.c
+    runtime/src/recomp_log.c
     runtime/src/recomp_cpu.c
     runtime/src/win32_kernel32.c
     runtime/src/win32_user32_gdi.c

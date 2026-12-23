@@ -41,6 +41,7 @@ typedef int dk2_sock_t;
 #endif
 
 #include "win32_hle.h"
+#include "recomp_log.h"
 
 #include <SDL.h>
 #include <pthread.h>
@@ -602,7 +603,7 @@ static void enqueue_event_locked(uint32_t player_id, uint32_t msg_type,
                                  const void *data, uint32_t data_size,
                                  bool is_ack, uint32_t ack_msg_id, uint32_t ack_status) {
     if (g_in_count >= NET_MAX_INBOUND_EVENTS) {
-        fprintf(stderr, "[win32-net] Warning: inbound event queue full, dropping msg_type=%u\n", msg_type);
+        LOG_WARN("win32-net", "Inbound event queue full, dropping msg_type=%u", msg_type);
         return;
     }
     InboundEvent *ev = &g_in_q[g_in_tail];
@@ -729,7 +730,7 @@ static void host_drop_client_locked(uint32_t slot) {
     uint32_t dpid = g_players[slot].dpid;
     char pname[32];
     utf16_to_utf8(g_players[slot].name, 16, pname, sizeof(pname));
-    printf("[win32-net] Host: player slot %u ('%s', dpid=%u) left\n", slot, pname, dpid);
+    LOG_INFO("win32-net", "Host: player slot %u ('%s', dpid=%u) left", slot, pname, dpid);
 
     memset(&g_players[slot], 0, sizeof(g_players[slot]));
     recount_players_locked();
@@ -805,8 +806,8 @@ static void host_handle_pending_frame_locked(int pidx, const NetFrameHdr *hdr, c
 
         char pname[32];
         utf16_to_utf8(g_players[s].name, 16, pname, sizeof(pname));
-        printf("[win32-net] Host: player '%s' joined slot %u (dpid=%u, players=%u/%u)\n",
-               pname, s, dpid, g_session_desc.dwCurrentPlayers, g_session_desc.dwMaxPlayers);
+        LOG_INFO("win32-net", "Host: player '%s' joined slot %u (dpid=%u, players=%u/%u)",
+                 pname, s, dpid, g_session_desc.dwCurrentPlayers, g_session_desc.dwMaxPlayers);
 
         /* Notify all OTHER clients about the newly joined player */
         for (uint32_t i = 1; i < MLDPLAY_MAX_PLAYERS; i++) {
@@ -1180,7 +1181,7 @@ static void *net_io_thread_main(void *arg) {
             } else if (pkind[i] == 4) {
                 if (g_host_conn.sock != DK2_INVALID_SOCK) {
                     if (!peer_recv_bytes(&g_host_conn) || !peer_drain_frames(&g_host_conn, 2, 0)) {
-                        printf("[win32-net] Client: lost connection to host\n");
+                        LOG_INFO("win32-net", "Client: lost connection to host");
                         peer_close(&g_host_conn);
                         g_in_session = false;
                         enqueue_event_locked(MLDPLAY_TARGET_HOST, MLDPLAY_MSG_SESSION_LOST, NULL, 0, false, 0, 0);
@@ -1381,7 +1382,7 @@ static void poll_udp_discover_responses(int wait_ms) {
 
 void win32_net_set_game_mgr(uint32_t mgr_va) {
     g_game_net_mgr_va = mgr_va;
-    printf("[win32-net] Registered in-game net sync timer mgr=0x%08x\n", mgr_va);
+    LOG_DEBUG("win32-net", "Registered in-game net sync timer mgr=0x%08x", mgr_va);
 }
 
 void win32_net_pump(CpuState *c) {
@@ -1690,14 +1691,14 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         if (!g_enum_scratch_va) {
             g_enum_scratch_va = win32_guest_alloc(c, 256, true);
         }
-        printf("[win32-net] MLDPlay::StartupNetwork(cb=0x%08x)\n", cb_va);
+        LOG_DEBUG("win32-net", "MLDPlay::StartupNetwork(cb=0x%08x)", cb_va);
         stdcall_ret(c, 1, 1);
         return true;
     }
 
     /* 2. ShutdownNetwork() */
     if (strstr(name, "ShutdownNetwork")) {
-        printf("[win32-net] MLDPlay::ShutdownNetwork()\n");
+        LOG_DEBUG("win32-net", "MLDPlay::ShutdownNetwork()");
         net_stop_session();
         g_net_started = false;
         g_mldplay_cb_va = 0;
@@ -1720,7 +1721,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
             stdcall_ret(c, 2, 0);
             return true;
         }
-        printf("[win32-net] MLDPlay::EnumerateServices(cb=0x%08x, ctx=0x%08x)\n", cb_va, ctx_va);
+        LOG_DEBUG("win32-net", "MLDPlay::EnumerateServices(cb=0x%08x, ctx=0x%08x)", cb_va, ctx_va);
 
         if (!g_svc0_va) {
             g_svc0_va = alloc_service_info(c, GUID_LAN_SP, "LAN (Auto-Discover)", NULL);
@@ -1836,8 +1837,8 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
             g_target_host[--hl] = '\0';
         }
 
-        printf("[win32-net] MLDPlay::SetupConnection(host='%s', port=%u, ctx=0x%08x)\n",
-               g_target_host, g_target_port, ctx_va);
+        LOG_DEBUG("win32-net", "MLDPlay::SetupConnection(host='%s', port=%u, ctx=0x%08x)",
+                  g_target_host, g_target_port, ctx_va);
         stdcall_ret(c, 3, 1);
         return true;
     }
@@ -1894,7 +1895,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         /* Bind TCP listening socket */
         dk2_sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
         if (ls == DK2_INVALID_SOCK) {
-            fprintf(stderr, "[win32-net] CreateSession: socket() failed\n");
+            LOG_ERROR("win32-net", "CreateSession: socket() failed");
             stdcall_ret(c, 5, MLDPLAY_ERROR);
             return true;
         }
@@ -1913,7 +1914,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         }
         sin.sin_port = htons(g_target_port);
         if (bind(ls, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(ls, 8) != 0) {
-            fprintf(stderr, "[win32-net] CreateSession: TCP bind/listen on port %u failed\n", g_target_port);
+            LOG_ERROR("win32-net", "CreateSession: TCP bind/listen on port %u failed", g_target_port);
             dk2_close_sock(ls);
             stdcall_ret(c, 5, MLDPLAY_ERROR);
             return true;
@@ -1973,8 +1974,8 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         char sname_u8[64], pname_u8[32];
         utf16_to_utf8(g_session_desc.wszSessionName, 32, sname_u8, sizeof(sname_u8));
         utf16_to_utf8(g_players[0].name, 16, pname_u8, sizeof(pname_u8));
-        printf("[win32-net] MLDPlay::CreateSession('%s', host='%s', ver=%u.%u, max=%u, port=%u) -> OK\n",
-               sname_u8, pname_u8, game_version >> 16, game_version & 0xFFFFu, max_players, g_target_port);
+        LOG_INFO("win32-net", "MLDPlay::CreateSession('%s', host='%s', ver=%u.%u, max=%u, port=%u) -> OK",
+                 sname_u8, pname_u8, game_version >> 16, game_version & 0xFFFFu, max_players, g_target_port);
 
         stdcall_ret(c, 5, MLDPLAY_OK);
         return true;
@@ -2014,11 +2015,11 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         ina.s_addr = ip_be;
         char ip_txt[32] = "";
         inet_ntop(AF_INET, &ina, ip_txt, sizeof(ip_txt));
-        printf("[win32-net] MLDPlay::JoinSession connecting to %s:%u...\n", ip_txt, port);
+        LOG_INFO("win32-net", "MLDPlay::JoinSession connecting to %s:%u...", ip_txt, port);
 
         dk2_sock_t s = tcp_connect_timeout(ip_be, port, 3000);
         if (s == DK2_INVALID_SOCK) {
-            fprintf(stderr, "[win32-net] JoinSession: TCP connect to %s:%u failed\n", ip_txt, port);
+            LOG_ERROR("win32-net", "JoinSession: TCP connect to %s:%u failed", ip_txt, port);
             stdcall_ret(c, 4, MLDPLAY_ERROR);
             return true;
         }
@@ -2071,8 +2072,8 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         }
 
         if (out_pid_va) mem_w32(c, out_pid_va, g_local_slot);
-        printf("[win32-net] MLDPlay::JoinSession -> OK (slot=%u, dpid=%u, players=%u/%u)\n",
-               g_local_slot, rsp.assigned_dpid, g_session_desc.dwCurrentPlayers, g_session_desc.dwMaxPlayers);
+        LOG_INFO("win32-net", "MLDPlay::JoinSession -> OK (slot=%u, dpid=%u, players=%u/%u)",
+                 g_local_slot, rsp.assigned_dpid, g_session_desc.dwCurrentPlayers, g_session_desc.dwMaxPlayers);
 
         stdcall_ret(c, 4, MLDPLAY_OK);
         return true;
@@ -2080,7 +2081,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
 
     /* 10. DestroySession() */
     if (strstr(name, "DestroySession")) {
-        printf("[win32-net] MLDPlay::DestroySession()\n");
+        LOG_INFO("win32-net", "MLDPlay::DestroySession()");
         net_stop_session();
         stdcall_ret(c, 0, 1);
         return true;
@@ -2144,8 +2145,8 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
             memcpy(g_session_desc.wszSessionName, in_sd.wszSessionName, sizeof(g_session_desc.wszSessionName));
         }
         recount_players_locked();
-        printf("[win32-net] MLDPlay::SetSessionDesc(ver=%u.%u, cur=%u/%u, u1=0x%08x, u2=0x%08x, u3=0x%08x)\n",
-               g_session_desc.dwVersion >> 16, g_session_desc.dwVersion & 0xFFFFu,
+        LOG_DEBUG("win32-net", "MLDPlay::SetSessionDesc(ver=%u.%u, cur=%u/%u, u1=0x%08x, u2=0x%08x, u3=0x%08x)",
+                  g_session_desc.dwVersion >> 16, g_session_desc.dwVersion & 0xFFFFu,
                g_session_desc.dwCurrentPlayers, g_session_desc.dwMaxPlayers,
                g_session_desc.dwUser1, g_session_desc.dwUser2, g_session_desc.dwUser3);
         if (g_is_host) {
@@ -2169,7 +2170,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         if (enable) g_session_desc.dwFlags &= ~0x08u;
         else        g_session_desc.dwFlags |=  0x08u;
         pthread_mutex_unlock(&g_net_mutex);
-        printf("[win32-net] MLDPlay::EnableNewPlayers(%u)\n", enable);
+        LOG_DEBUG("win32-net", "MLDPlay::EnableNewPlayers(%u)", enable);
         stdcall_ret(c, 1, 0);
         return true;
     }
@@ -2382,7 +2383,7 @@ bool win32_dispatch_weanetr(CpuState *c, const char *name) {
         return true;
     }
 
-    fprintf(stderr, "[win32-net] Unhandled weanetr.dll!%s\n", name);
+    LOG_WARN("win32-net", "Unhandled weanetr.dll!%s", name);
     stdcall_ret(c, 0, 0);
     return true;
 }

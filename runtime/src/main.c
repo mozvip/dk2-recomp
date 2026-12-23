@@ -1,5 +1,6 @@
 #include "recomp_cpu.h"
 #include "recomp_dispatch.h"
+#include "recomp_log.h"
 #include "win32_hle.h"
 #include "vk_renderer.h"
 
@@ -20,7 +21,7 @@ static void on_termination_signal(int sig) {
 static bool load_pe_into_guest_mem(CpuState *cpu, const char *exe_path) {
     FILE *f = fopen(exe_path, "rb");
     if (!f) {
-        fprintf(stderr, "[recomp] Failed to open PE binary: %s\n", exe_path);
+        LOG_ERROR("recomp", "Failed to open PE binary: %s", exe_path);
         return false;
     }
     fseek(f, 0, SEEK_END);
@@ -68,7 +69,7 @@ static bool load_pe_into_guest_mem(CpuState *cpu, const char *exe_path) {
     }
 
     free(raw);
-    printf("[recomp] Loaded %u PE sections from %s at 0x%08x\n", nsec, exe_path, img_base);
+    LOG_INFO("recomp", "Loaded %u PE sections from %s at 0x%08x", nsec, exe_path, img_base);
     return true;
 }
 
@@ -76,6 +77,16 @@ int main(int argc, char **argv) {
     const char *game_dir = "/mnt/Games2T/SteamLibrary/steamapps/common/Dungeon Keeper 2";
     bool dry_run = false;
     char extra_args[512] = {0};
+
+    const char *log_env = getenv("DK2_LOG_LEVEL");
+    if (log_env && log_env[0]) {
+        RecompLogLevel lvl;
+        if (recomp_log_parse_level(log_env, &lvl)) {
+            recomp_log_set_level(lvl);
+        } else {
+            LOG_WARN("recomp", "Ignoring invalid DK2_LOG_LEVEL='%s' (expected: trace, debug, info, warn, error, off)", log_env);
+        }
+    }
 
     const char *ren_env = getenv("DK2_RENDERER");
     if (ren_env) {
@@ -89,6 +100,26 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc) {
             game_dir = argv[++i];
+        } else if (strcmp(argv[i], "--log-level") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[ERROR] [recomp] Missing value for --log-level (expected: trace, debug, info, warn, error, off)\n");
+                return 1;
+            }
+            const char *lvl_str = argv[++i];
+            RecompLogLevel lvl;
+            if (!recomp_log_parse_level(lvl_str, &lvl)) {
+                fprintf(stderr, "[ERROR] [recomp] Invalid --log-level '%s' (expected: trace, debug, info, warn, error, off)\n", lvl_str);
+                return 1;
+            }
+            recomp_log_set_level(lvl);
+        } else if (strncmp(argv[i], "--log-level=", 12) == 0) {
+            const char *lvl_str = argv[i] + 12;
+            RecompLogLevel lvl;
+            if (!recomp_log_parse_level(lvl_str, &lvl)) {
+                fprintf(stderr, "[ERROR] [recomp] Invalid --log-level='%s' (expected: trace, debug, info, warn, error, off)\n", lvl_str);
+                return 1;
+            }
+            recomp_log_set_level(lvl);
         } else if (strcmp(argv[i], "--vulkan") == 0) {
             vk_renderer_set_enabled(true);
         } else if (strcmp(argv[i], "--opengl") == 0) {
@@ -141,7 +172,7 @@ int main(int argc, char **argv) {
     cpu.mem_size = 1024u * 1024u * 1024u; /* 1 GB flat 32-bit guest RAM (demand-paged) */
     cpu.mem = (uint8_t *)calloc(1, cpu.mem_size);
     if (!cpu.mem) {
-        fprintf(stderr, "[recomp] Failed to allocate 1 GB guest RAM\n");
+        LOG_ERROR("recomp", "Failed to allocate 1 GB guest RAM");
         return 1;
     }
 
@@ -159,8 +190,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[recomp] Ready: %u lifted functions, %u IAT imports, entry=0x%08x\n",
-           g_recomp_fn_count, g_recomp_iat_count, g_recomp_entry_va);
+    LOG_INFO("recomp", "Ready: %u lifted functions, %u IAT imports, entry=0x%08x",
+             g_recomp_fn_count, g_recomp_iat_count, g_recomp_entry_va);
 
     signal(SIGINT, on_termination_signal);
     signal(SIGTERM, on_termination_signal);
@@ -169,7 +200,7 @@ int main(int argc, char **argv) {
         /* Push sentinel return address and enter lifted CRT entry point */
         cpu_push32(&cpu, 0xDEAD0000u);
         recomp_call_indirect(&cpu, g_recomp_entry_va);
-        printf("[recomp] Entry returned (EAX=0x%08x)\n", cpu.eax);
+        LOG_INFO("recomp", "Entry returned (EAX=0x%08x)", cpu.eax);
     }
 
     win32_hle_shutdown();

@@ -1,4 +1,5 @@
 #include "win32_hle.h"
+#include "recomp_log.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -435,7 +436,7 @@ bool win32_hle_try_dispatch(CpuState *cpu, uint32_t target_va) {
         if (win32_dispatch_directx(cpu, ent->dll, ent->name)) return true;
     }
 
-    fprintf(stderr, "[win32] Unhandled import: %s!%s (ord=%u)\n", ent->dll, ent->name, ent->ordinal);
+    LOG_WARN("win32", "Unhandled import: %s!%s (ord=%u)", ent->dll, ent->name, ent->ordinal);
     stdcall_ret(cpu, 0, 0);
     return true;
 }
@@ -862,11 +863,11 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             return true;
         }
         if (mkdir_p_host(host_path)) {
-            printf("[win32-fs] CreateDirectoryA('%s') -> OK (%s)\n", win_path, host_path);
+            LOG_DEBUG("win32-fs", "CreateDirectoryA('%s') -> OK (%s)", win_path, host_path);
             g_last_error = 0;
             stdcall_ret(c, 2, 1);
         } else {
-            printf("[win32-fs] CreateDirectoryA('%s') -> FAILED (%s)\n", win_path, host_path);
+            LOG_WARN("win32-fs", "CreateDirectoryA('%s') -> FAILED (%s)", win_path, host_path);
             g_last_error = 3; /* ERROR_PATH_NOT_FOUND */
             stdcall_ret(c, 2, 0);
         }
@@ -963,8 +964,8 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             }
         }
         if (tid_va) mem_w32(c, tid_va, 2);
-        printf("[win32] CreateThread(start=0x%08x, param=0x%08x -> fn=0x%08x arg=0x%08x)\n",
-               start, param, fn, fn_arg);
+        LOG_DEBUG("win32", "CreateThread(start=0x%08x, param=0x%08x -> fn=0x%08x arg=0x%08x)",
+                  start, param, fn, fn_arg);
         stdcall_ret(c, 6, 0x00002010u);
         return true;
     }
@@ -1039,7 +1040,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         } else {
             /* OPEN_EXISTING (3) or default */
             if (!exists) {
-                printf("[win32-fs] CreateFileA('%s') -> NOT_FOUND (host='%s')\n", win_path, host_path);
+                LOG_TRACE("win32-fs", "CreateFileA('%s') -> NOT_FOUND (host='%s')", win_path, host_path);
                 g_last_error = 2; /* ERROR_FILE_NOT_FOUND */
                 stdcall_ret(c, 7, 0xFFFFFFFFu);
                 return true;
@@ -1048,7 +1049,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         }
 
         if (!f) {
-            printf("[win32-fs] CreateFileA('%s', disp=%u) -> FAILED (host='%s')\n", win_path, disp, host_path);
+            LOG_WARN("win32-fs", "CreateFileA('%s', disp=%u) -> FAILED (host='%s')", win_path, disp, host_path);
             g_last_error = 2; /* ERROR_FILE_NOT_FOUND */
             stdcall_ret(c, 7, 0xFFFFFFFFu);
             return true;
@@ -1057,7 +1058,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
             if (!g_open_files[i]) {
                 g_open_files[i] = f;
                 g_last_error = ok_err;
-                printf("[win32-fs] CreateFileA('%s', disp=%u) -> handle 0x%x\n", win_path, disp, FILE_HANDLE_BASE + i);
+                LOG_TRACE("win32-fs", "CreateFileA('%s', disp=%u) -> handle 0x%x", win_path, disp, FILE_HANDLE_BASE + i);
                 stdcall_ret(c, 7, FILE_HANDLE_BASE + i);
                 return true;
             }
@@ -1101,8 +1102,24 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
                     }
                 }
                 if (is_text) {
-                    printf("[dk2-log] %.*s", (int)n, (const char *)(c->mem + buf));
-                    if (c->mem[buf + n - 1] != '\n') printf("\n");
+                    const char *text = (const char *)(c->mem + buf);
+                    uint32_t pos = 0;
+                    while (pos < n) {
+                        uint32_t end = pos;
+                        while (end < n && text[end] != '\n' && text[end] != '\r') end++;
+                        uint32_t len = end - pos;
+                        bool has_non_ws = false;
+                        for (uint32_t k = 0; k < len; k++) {
+                            if (text[pos + k] != ' ' && text[pos + k] != '\t') {
+                                has_non_ws = true;
+                                break;
+                            }
+                        }
+                        if (has_non_ws) {
+                            LOG_DEBUG("dk2-log", "%.*s", (int)len, text + pos);
+                        }
+                        pos = end + 1u;
+                    }
                 }
             }
             if (out_written) mem_w32(c, out_written, (uint32_t)put);
@@ -1661,7 +1678,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
     }
     if (strcmp(name, "LoadLibraryA") == 0) {
         const char *lib = guest_cstr(c, stdcall_arg(c, 0));
-        printf("[win32] LoadLibraryA('%s')\n", lib);
+        LOG_DEBUG("win32", "LoadLibraryA('%s')", lib);
         stdcall_ret(c, 1, 0x20000000u);
         return true;
     }
@@ -1671,7 +1688,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
     }
     if (strcmp(name, "GetProcAddress") == 0) {
         const char *sym = guest_cstr(c, stdcall_arg(c, 1));
-        printf("[win32] GetProcAddress('%s') -> 0\n", sym);
+        LOG_DEBUG("win32", "GetProcAddress('%s') -> 0", sym);
         stdcall_ret(c, 2, 0);
         return true;
     }
@@ -1721,7 +1738,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
         return true;
     }
     if (strcmp(name, "OutputDebugStringA") == 0) {
-        printf("[dk2-dbg] %s", guest_cstr(c, stdcall_arg(c, 0)));
+        LOG_DEBUG("dk2-dbg", "%s", guest_cstr(c, stdcall_arg(c, 0)));
         stdcall_ret(c, 1, 0);
         return true;
     }
@@ -1741,7 +1758,7 @@ bool win32_dispatch_kernel32(CpuState *c, const char *name) {
     }
     if (strcmp(name, "ExitProcess") == 0) {
         uint32_t code = stdcall_arg(c, 0);
-        printf("[win32] KERNEL32!ExitProcess(%u)\n", code);
+        LOG_INFO("win32", "KERNEL32!ExitProcess(%u)", code);
         win32_hle_shutdown();
         exit((int)code);
     }

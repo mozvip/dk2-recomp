@@ -1,4 +1,5 @@
 #include "tex_replace.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 
 #include <ctype.h>
@@ -407,8 +408,8 @@ void tex_replace_init(void) {
 
     scan_dir_recursive(g_replace_dir);
     if (g_table_count > 0) {
-        printf("[tex-replace] Indexed %zu replacement texture(s) from '%s'\n",
-               g_table_count, g_replace_dir);
+        LOG_INFO("tex-replace", "Indexed %zu replacement texture(s) from '%s'",
+                 g_table_count, g_replace_dir);
     }
 }
 
@@ -419,8 +420,8 @@ void tex_replace_reload(void) {
     }
     table_clear();
     scan_dir_recursive(g_replace_dir);
-    printf("[tex-replace] Rescanned '%s': %zu replacement texture(s)\n",
-           g_replace_dir, g_table_count);
+    LOG_INFO("tex-replace", "Rescanned '%s': %zu replacement texture(s)",
+             g_replace_dir, g_table_count);
 }
 
 void tex_replace_shutdown(void) {
@@ -473,10 +474,10 @@ bool tex_replace_process_ex(uint32_t w, uint32_t h, const uint32_t *rgba,
                 e->rgba = load_png_rgba(e->path, &e->w, &e->h);
                 if (e->rgba) {
                     g_stat_loaded++;
-                    printf("[tex-replace] Loaded %016llx (%ux%u -> %ux%u) from '%s'\n",
-                           (unsigned long long)hash, w, h, e->w, e->h, e->path);
+                    LOG_DEBUG("tex-replace", "Loaded %016llx (%ux%u -> %ux%u) from '%s'",
+                              (unsigned long long)hash, w, h, e->w, e->h, e->path);
                 } else {
-                    fprintf(stderr, "[tex-replace] Failed to load PNG '%s'\n", e->path);
+                    LOG_WARN("tex-replace", "Failed to load PNG '%s'", e->path);
                 }
             }
             if (e->rgba) {
@@ -493,7 +494,7 @@ bool tex_replace_process_ex(uint32_t w, uint32_t h, const uint32_t *rgba,
                     if (e->nrm_rgba) {
                         g_stat_loaded_nrm++;
                     } else {
-                        fprintf(stderr, "[tex-replace] Failed to load normal PNG '%s'\n", e->nrm_path);
+                        LOG_WARN("tex-replace", "Failed to load normal PNG '%s'", e->nrm_path);
                     }
                 }
                 if (e->nrm_rgba) {

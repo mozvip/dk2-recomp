@@ -1,5 +1,6 @@
 #include "recomp_cpu.h"
 #include "recomp_dispatch.h"
+#include "recomp_log.h"
 #include "win32_hle.h"
 
 #include <stdlib.h>
@@ -66,9 +67,9 @@ void recomp_call_indirect(CpuState *cpu, uint32_t target_va) {
     }
     static uint32_t unres_count = 0;
     if (unres_count < 16) {
-        fprintf(stderr,
-                "[recomp] Unresolved indirect call/jmp to 0x%08x from caller~0x%08x (ESP=0x%08x EAX=0x%08x ECX=0x%08x EDX=0x%08x)\n",
-                target_va, mem_r32(cpu, cpu->esp), cpu->esp, cpu->eax, cpu->ecx, cpu->edx);
+        LOG_WARN("recomp",
+                 "Unresolved indirect call/jmp to 0x%08x from caller~0x%08x (ESP=0x%08x EAX=0x%08x ECX=0x%08x EDX=0x%08x)",
+                 target_va, mem_r32(cpu, cpu->esp), cpu->esp, cpu->eax, cpu->ecx, cpu->edx);
         unres_count++;
     }
     /* Pop return address so caller doesn't immediately corrupt stack during bring-up */
@@ -79,8 +80,8 @@ void recomp_call_indirect(CpuState *cpu, uint32_t target_va) {
 void recomp_unimplemented(CpuState *cpu, uint32_t va, const char *desc) {
     static uint32_t logged = 0;
     if (logged < 64) {
-        fprintf(stderr, "[recomp] Unimplemented x86 at 0x%08x: %s (EAX=0x%08x ESP=0x%08x)\n",
-                va, desc, cpu->eax, cpu->esp);
+        LOG_WARN("recomp", "Unimplemented x86 at 0x%08x: %s (EAX=0x%08x ESP=0x%08x)",
+                 va, desc, cpu->eax, cpu->esp);
         logged++;
     }
 }

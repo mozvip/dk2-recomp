@@ -1,5 +1,6 @@
 #include "win32_hle.h"
 #include "recomp_controller.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 #include "vk_renderer.h"
 
@@ -216,7 +217,7 @@ void win32_request_quit(void) {
 void win32_pump_sdl_events(void) {
     uint32_t now_ticks = SDL_GetTicks();
     if (g_quit_requested && (now_ticks - g_quit_req_ms) >= 250u) {
-        printf("[win32-ui] Clean exit after quit request\n");
+        LOG_INFO("win32-ui", "Clean exit after quit request");
         win32_hle_shutdown();
         exit(0);
     }
@@ -247,8 +248,8 @@ void win32_pump_sdl_events(void) {
         if (ev.type == SDL_KEYDOWN && !ev.key.repeat &&
             ev.key.keysym.scancode == SDL_SCANCODE_F9) {
             g_recomp_cfg.enhancements_enabled = !g_recomp_cfg.enhancements_enabled;
-            printf("[recomp] Graphical enhancements: %s\n",
-                   g_recomp_cfg.enhancements_enabled ? "ON" : "OFF (Classic)");
+            LOG_INFO("recomp", "Graphical enhancements: %s",
+                     g_recomp_cfg.enhancements_enabled ? "ON" : "OFF (Classic)");
             continue;
         }
         if (ev.type == SDL_KEYDOWN && !ev.key.repeat &&
@@ -802,8 +803,8 @@ void *win32_ensure_sdl_window(const char *title, int width, int height) {
                     win_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                     win_w, win_h, SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
                 if (!g_sdl_window) {
-                    fprintf(stderr, "[win32-ui] SDL_WINDOW_VULKAN failed (%s), falling back to OpenGL\n",
-                            SDL_GetError());
+                    LOG_WARN("win32-ui", "SDL_WINDOW_VULKAN failed (%s), falling back to OpenGL",
+                             SDL_GetError());
                     vk_renderer_set_enabled(false);
                     use_vk = false;
                 }
@@ -1155,8 +1156,8 @@ static void reg_store_init(void) {
         }
     }
     fclose(f);
-    printf("[win32-reg] Loaded %zu registry value(s) across %zu key(s) from '%s'\n",
-           g_reg_val_count, g_reg_key_count, g_reg_file_path);
+    LOG_INFO("win32-reg", "Loaded %zu registry value(s) across %zu key(s) from '%s'",
+             g_reg_val_count, g_reg_key_count, g_reg_file_path);
 }
 
 static const char *reg_resolve_handle_path(uint32_t hkey) {
@@ -1469,9 +1470,9 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
                 if (dw_type == 4u && src && cb_data >= 4u) {
                     uint32_t dw = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
                                   ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
-                    printf("[win32-reg] Set [%s] '%s' = dword:%u\n", key_path, vname, dw);
+                    LOG_DEBUG("win32-reg", "Set [%s] '%s' = dword:%u", key_path, vname, dw);
                 } else {
-                    printf("[win32-reg] Set [%s] '%s' (type=%u, %u bytes)\n", key_path, vname, dw_type, cb_data);
+                    LOG_DEBUG("win32-reg", "Set [%s] '%s' (type=%u, %u bytes)", key_path, vname, dw_type, cb_data);
                 }
             }
             stdcall_ret(c, 6, 0 /* ERROR_SUCCESS */);
@@ -1536,7 +1537,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
                     }
                     if (!h) fclose(fp);
                 }
-                printf("[win32-mmio] mmioOpenA('%s') -> 0x%x\n", gpath, h);
+                LOG_DEBUG("win32-mmio", "mmioOpenA('%s') -> 0x%x", gpath, h);
             }
             stdcall_ret(c, 3, h);
             return true;
@@ -1630,7 +1631,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
         win32_ensure_sdl_window(title, 1024, 768);
         push_win_msg(0x001Cu /* WM_ACTIVATEAPP */, 1, 0);
         push_win_msg(0x0007u /* WM_SETFOCUS */, 0, 0);
-        printf("[win32-ui] CreateWindowExA('%s') -> SDL_Window=%p\n", title, (void *)g_sdl_window);
+        LOG_DEBUG("win32-ui", "CreateWindowExA('%s') -> SDL_Window=%p", title, (void *)g_sdl_window);
         stdcall_ret(c, 12, 0x00010001u); /* Fake HWND */
         return true;
     }
@@ -1791,7 +1792,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
     if (strcmp(name, "MessageBoxA") == 0) {
         const char *text = guest_cstr(c, stdcall_arg(c, 1));
         const char *cap  = guest_cstr(c, stdcall_arg(c, 2));
-        printf("[win32] MessageBoxA [%s]: %s\n", cap, text);
+        LOG_INFO("win32", "MessageBoxA [%s]: %s", cap, text);
         stdcall_ret(c, 4, 1);
         return true;
     }
@@ -1809,7 +1810,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
             if (!ch) break;
             cap[i] = (ch < 128) ? (char)ch : '?';
         }
-        printf("[win32] MessageBoxW [%s]: %s\n", cap, text);
+        LOG_INFO("win32", "MessageBoxW [%s]: %s", cap, text);
         stdcall_ret(c, 4, 1);
         return true;
     }
@@ -1840,7 +1841,7 @@ bool win32_dispatch_user32_gdi(CpuState *c, const char *dll, const char *name) {
         return true;
     }
 
-    fprintf(stderr, "[win32] Stub %s!%s\n", dll, name);
+    LOG_WARN("win32", "Stub %s!%s", dll, name);
     stdcall_ret(c, 0, 0);
     return true;
 }

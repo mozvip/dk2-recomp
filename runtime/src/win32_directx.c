@@ -1,4 +1,5 @@
 #include "win32_hle.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 #include "tex_replace.h"
 #include "vk_renderer.h"
@@ -178,7 +179,7 @@ static bool ensure_gl_context(void) {
                 g_vk_ctx_ready = true;
                 return true;
             }
-            fprintf(stderr, "[win32-vk] Vulkan initialization failed, falling back to OpenGL\n");
+            LOG_WARN("win32-vk", "Vulkan initialization failed, falling back to OpenGL");
             vk_renderer_shutdown();
             vk_renderer_set_enabled(false);
             win32_destroy_sdl_window();
@@ -190,7 +191,7 @@ static bool ensure_gl_context(void) {
     if (!win) return false;
     g_gl_ctx = SDL_GL_CreateContext(win);
     if (!g_gl_ctx) {
-        fprintf(stderr, "[win32-gl] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        LOG_ERROR("win32-gl", "SDL_GL_CreateContext failed: %s", SDL_GetError());
         return false;
     }
     SDL_GL_SetSwapInterval(1);
@@ -202,8 +203,8 @@ static bool ensure_gl_context(void) {
         glGetFloatv(0x84FFu /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */, &max_aniso);
         if (glGetError() != GL_NO_ERROR || max_aniso < 1.0f) max_aniso = 1.0f;
         if (max_aniso > 16.0f) max_aniso = 16.0f;
-        printf("[win32-gl] Quality: %dx MSAA, %.0fx Anisotropic Filtering\n",
-               samples > 1 ? samples : 1, max_aniso);
+        LOG_INFO("win32-gl", "Quality: %dx MSAA, %.0fx Anisotropic Filtering",
+                 samples > 1 ? samples : 1, max_aniso);
     }
     glGenTextures(1, &g_fb_gl_tex);
     glBindTexture(GL_TEXTURE_2D, g_fb_gl_tex);
@@ -853,8 +854,8 @@ static void present_guest_framebuffer(CpuState *c) {
     g_frame_num++;
     uint32_t frame_num = g_frame_num;
     if (frame_num == 1 || frame_num == 3 || frame_num == 121 || frame_num == 130 || (frame_num % 60) == 0) {
-        printf("[win32-dx] Present frame #%u (%ux%u@%ubpp, d3d=%d)\n",
-               frame_num, g_fb_width, g_fb_height, g_fb_bpp, g_d3d_drew ? 1 : 0);
+        LOG_TRACE("win32-dx", "Present frame #%u (%ux%u@%ubpp, d3d=%d)",
+                  frame_num, g_fb_width, g_fb_height, g_fb_bpp, g_d3d_drew ? 1 : 0);
     }
     if (!ensure_gl_context()) return;
     SDL_Window *win = (SDL_Window *)win32_ensure_sdl_window(NULL, 0, 0);
@@ -1062,30 +1063,29 @@ static void present_guest_framebuffer(CpuState *c) {
         s_prof_log = (pe && pe[0] && atoi(pe) != 0) ? 1 : 0;
     }
     if (s_prof_log && (frame_num % 30) == 0) {
-        printf("[prof] f=%u total=%.2fms work=%.2fms | game=%.2f d3d=%.2f(%u draws,%u tris,%u ups) conv=%.2f up=%.2f clr=%.2f swap=%.2f\n",
-               frame_num, s_last_frame_ms, work_ms, game_cpu_ms, d3d_ms, g_stat_draw_calls,
-               g_stat_triangles, g_stat_tex_uploads,
-               conv_ms, up_ms, g_last_fb_clear_ms, g_last_swap_ms);
+        LOG_INFO("prof", "f=%u total=%.2fms work=%.2fms | game=%.2f d3d=%.2f(%u draws,%u tris,%u ups) conv=%.2f up=%.2f clr=%.2f swap=%.2f",
+                 frame_num, s_last_frame_ms, work_ms, game_cpu_ms, d3d_ms, g_stat_draw_calls,
+                 g_stat_triangles, g_stat_tex_uploads,
+                 conv_ms, up_ms, g_last_fb_clear_ms, g_last_swap_ms);
         if (vk_renderer_is_enabled()) {
             VkProfileStats vp;
             vk_renderer_get_profile_stats(&vp);
             if (vp.valid) {
-                printf("[prof-vk] %ux%u %uxMSAA rt=%ux%u(tris=%u,lights=%u,pt=%d,spp=%d,bnc=%d) splits=%u syncUp=%u hudKB=%u\n"
-                       "          GPU(ms): total=%.2f | pass1=%.2f hudCopy=%.2f | rtAS=%.2f rtTrace=%.2f rtTemp=%.2f rtDen0=%.2f rtDen1=%.2f | ssao=%.2f bloom=%.2f pass2=%.2f\n"
-                       "          CPU-vk(ms): fenceWait=%.2f acquire=%.2f waterDet=%.2f rtPush=%.2f rtLights=%.2f\n",
-                       vp.swap_w, vp.swap_h, vp.msaa, vp.rt_w, vp.rt_h,
-                       vp.rt_tris, vp.rt_lights,
-                       g_recomp_cfg.vk_rt_full_pt ? 1 : 0, g_recomp_cfg.vk_rt_spp, g_recomp_cfg.vk_rt_bounces,
-                       vp.rp3d_splits, vp.tex_sync_uploads, vp.hud_upload_kb,
-                       vp.gpu_total_ms, vp.gpu_pass1_ms, vp.gpu_hud_copy_ms,
-                       vp.gpu_rt_as_ms, vp.gpu_rt_trace_ms, vp.gpu_rt_temporal_ms,
-                       vp.gpu_rt_denoise0_ms, vp.gpu_rt_denoise1_ms,
-                       vp.gpu_ssao_ms, vp.gpu_bloom_ms, vp.gpu_pass2_ms,
-                       vp.cpu_fence_wait_ms, vp.cpu_acquire_ms, vp.cpu_water_det_ms,
-                       vp.cpu_rt_push_ms, vp.cpu_rt_lights_ms);
+                LOG_INFO("prof-vk", "%ux%u %uxMSAA rt=%ux%u(tris=%u,lights=%u,pt=%d,spp=%d,bnc=%d) splits=%u syncUp=%u hudKB=%u",
+                         vp.swap_w, vp.swap_h, vp.msaa, vp.rt_w, vp.rt_h,
+                         vp.rt_tris, vp.rt_lights,
+                         g_recomp_cfg.vk_rt_full_pt ? 1 : 0, g_recomp_cfg.vk_rt_spp, g_recomp_cfg.vk_rt_bounces,
+                         vp.rp3d_splits, vp.tex_sync_uploads, vp.hud_upload_kb);
+                LOG_INFO("prof-vk", "GPU(ms): total=%.2f | pass1=%.2f hudCopy=%.2f | rtAS=%.2f rtTrace=%.2f rtTemp=%.2f rtDen0=%.2f rtDen1=%.2f | ssao=%.2f bloom=%.2f pass2=%.2f",
+                         vp.gpu_total_ms, vp.gpu_pass1_ms, vp.gpu_hud_copy_ms,
+                         vp.gpu_rt_as_ms, vp.gpu_rt_trace_ms, vp.gpu_rt_temporal_ms,
+                         vp.gpu_rt_denoise0_ms, vp.gpu_rt_denoise1_ms,
+                         vp.gpu_ssao_ms, vp.gpu_bloom_ms, vp.gpu_pass2_ms);
+                LOG_INFO("prof-vk", "CPU-vk(ms): fenceWait=%.2f acquire=%.2f waterDet=%.2f rtPush=%.2f rtLights=%.2f",
+                         vp.cpu_fence_wait_ms, vp.cpu_acquire_ms, vp.cpu_water_det_ms,
+                         vp.cpu_rt_push_ms, vp.cpu_rt_lights_ms);
             }
         }
-        fflush(stdout);
     }
     static int s_exit_frame = -2;
     if (s_exit_frame == -2) {
@@ -1160,7 +1160,7 @@ static void present_guest_framebuffer(CpuState *c) {
                         fwrite(rgb + (size_t)y * win_w * 3u, 1, (size_t)win_w * 3u, fp);
                     }
                     fclose(fp);
-                    printf("[win32-dx] Saved screenshot to %s (%dx%d)\n", want_shot, win_w, win_h);
+                    LOG_INFO("win32-dx", "Saved screenshot to %s (%dx%d)", want_shot, win_w, win_h);
                 }
                 free(rgb);
             }
@@ -1270,7 +1270,7 @@ bool win32_dispatch_directx(CpuState *c, const char *dll, const char *name) {
         if (strcmp(name, "DirectDrawEnumerateA") == 0) {
             uint32_t cb_va  = stdcall_arg(c, 0);
             uint32_t ctx_va = stdcall_arg(c, 1);
-            printf("[win32-dx] DirectDrawEnumerateA(cb=0x%08x, ctx=0x%08x)\n", cb_va, ctx_va);
+            LOG_DEBUG("win32-dx", "DirectDrawEnumerateA(cb=0x%08x, ctx=0x%08x)", cb_va, ctx_va);
             if (cb_va) {
                 const char *desc = "Primary Display Driver (dk2-recomp)";
                 const char *drv  = "display";
@@ -1295,7 +1295,7 @@ bool win32_dispatch_directx(CpuState *c, const char *dll, const char *name) {
                 g_ddraw1_obj_va = create_com_object(c, COM_DDRAW1_BASE, 32);
             }
             if (out_dd) mem_w32(c, out_dd, g_ddraw1_obj_va);
-            printf("[win32-dx] DirectDrawCreate -> IDirectDraw1=0x%08x\n", g_ddraw1_obj_va);
+            LOG_DEBUG("win32-dx", "DirectDrawCreate -> IDirectDraw1=0x%08x", g_ddraw1_obj_va);
             stdcall_ret(c, 3, 0 /* DD_OK */);
             return true;
         }
@@ -1304,7 +1304,7 @@ bool win32_dispatch_directx(CpuState *c, const char *dll, const char *name) {
         uint32_t out_di = stdcall_arg(c, 2);
         uint32_t obj = create_com_object(c, COM_DINPUT_BASE, 16);
         if (out_di) mem_w32(c, out_di, obj);
-        printf("[win32-dx] DirectInputCreateA -> 0x%08x\n", obj);
+        LOG_DEBUG("win32-dx", "DirectInputCreateA -> 0x%08x", obj);
         stdcall_ret(c, 4, 0);
         return true;
     }
@@ -1312,11 +1312,11 @@ bool win32_dispatch_directx(CpuState *c, const char *dll, const char *name) {
         (strcmp(name, "DirectSoundCreate") == 0 || strcmp(name, "ord_1") == 0)) {
         uint32_t out_ds = stdcall_arg(c, 1);
         if (out_ds) mem_w32(c, out_ds, 0);
-        printf("[win32-dx] DirectSoundCreate -> DSERR_NODRIVER\n");
+        LOG_DEBUG("win32-dx", "DirectSoundCreate -> DSERR_NODRIVER");
         stdcall_ret(c, 3, 0x88780078u /* DSERR_NODRIVER */);
         return true;
     }
-    fprintf(stderr, "[win32-dx] Stub %s!%s (ESP=0x%08x)\n", dll, name, c->esp);
+    LOG_WARN("win32-dx", "Stub %s!%s (ESP=0x%08x)", dll, name, c->esp);
     stdcall_ret(c, 0, 0);
     return true;
 }
@@ -1335,7 +1335,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t ret_obj = stdcall_arg(c, 0);
                 /* IID_IDirect3D / IDirect3D2 / IDirect3D3 start with 0x3BBA0080 / 0x6AAE1EC1 / 0xBB223240 */
                 if (d1 == 0x3BBA0080u || d1 == 0x6AAE1EC1u || d1 == 0xBB223240u) {
-                    printf("[win32-dx] QueryInterface IID_IDirect3D* (d1=0x%08x)\n", d1);
+                    LOG_DEBUG("win32-dx", "QueryInterface IID_IDirect3D* (d1=0x%08x)", d1);
                     if (!g_d3d_obj_va) g_d3d_obj_va = create_com_object(c, COM_D3D_BASE, 16);
                     ret_obj = g_d3d_obj_va;
                 } else if (d1 == 0xB3A6F3E0u || d1 == 0x9C59509Au || d1 == 0x15E65EC0u) {
@@ -1379,8 +1379,8 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 if (is_screen) {
                     if (!g_primary_surf) g_primary_surf = surf;
                     else if (!g_back_surf) g_back_surf = surf;
-                    printf("[win32-dx] IDirectDraw::CreateSurface(PRIMARY %ux%u@%u) -> 0x%08x\n",
-                           dwW, dwH, dwBpp, surf);
+                    LOG_DEBUG("win32-dx", "IDirectDraw::CreateSurface(PRIMARY %ux%u@%u) -> 0x%08x",
+                              dwW, dwH, dwBpp, surf);
                 } else {
                     uint32_t bytes = dwW * dwH * ((dwBpp + 7u) / 8u);
                     if (bytes == 0) bytes = 64;
@@ -1479,8 +1479,8 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 if (g_fb_width == 0) g_fb_width = 1024;
                 if (g_fb_height == 0) g_fb_height = 768;
                 if (g_fb_bpp == 0) g_fb_bpp = 32;
-                printf("[win32-dx] IDirectDraw%s::SetDisplayMode(%ux%u @ %ubpp)\n",
-                       is_dd1 ? "1" : "4", g_fb_width, g_fb_height, g_fb_bpp);
+                LOG_INFO("win32-dx", "IDirectDraw%s::SetDisplayMode(%ux%u @ %ubpp)",
+                         is_dd1 ? "1" : "4", g_fb_width, g_fb_height, g_fb_bpp);
                 win32_input_set_fb_size(g_fb_width, g_fb_height);
                 if (g_primary_surf) {
                     mem_w32(c, g_primary_surf + 8, (g_fb_width & 0xFFFFu) | ((g_fb_height & 0xFFFFu) << 16));
@@ -1518,7 +1518,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirectDraw::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirectDraw::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -1856,7 +1856,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirectDrawSurface::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirectDrawSurface::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -1888,7 +1888,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 4: { /* EnumDevices (IDirect3D3: slot 3 is EnumDevices in IDirect3D3? Handle both 3 & 4!) */
                 uint32_t cb_va  = stdcall_arg(c, 1);
                 uint32_t ctx_va = stdcall_arg(c, 2);
-                printf("[win32-dx] IDirect3D3::EnumDevices(slot=%u, cb=0x%08x, ctx=0x%08x)\n", slot, cb_va, ctx_va);
+                LOG_DEBUG("win32-dx", "IDirect3D3::EnumDevices(slot=%u, cb=0x%08x, ctx=0x%08x)", slot, cb_va, ctx_va);
                 if (cb_va) {
                     /* IID_IDirect3DHALDevice = {84E63DE0-46AA-11CF-816F-0000C020156E} */
                     uint32_t guid_va = win32_guest_alloc(c, 16, true);
@@ -1942,7 +1942,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t out = stdcall_arg(c, 1);
                 if (!g_d3dvp_obj_va) g_d3dvp_obj_va = create_com_object(c, COM_D3DVP_BASE, 24);
                 if (out) mem_w32(c, out, g_d3dvp_obj_va);
-                printf("[win32-dx] IDirect3D2::CreateViewport -> 0x%08x\n", g_d3dvp_obj_va);
+                LOG_DEBUG("win32-dx", "IDirect3D2::CreateViewport -> 0x%08x", g_d3dvp_obj_va);
                 stdcall_ret(c, 3, 0);
                 return true;
             }
@@ -1950,7 +1950,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t out = stdcall_arg(c, 3);
                 if (!g_d3ddev_obj_va) g_d3ddev_obj_va = create_com_object(c, COM_D3DDEV_BASE, 48);
                 if (out) mem_w32(c, out, g_d3ddev_obj_va);
-                printf("[win32-dx] IDirect3D3::CreateDevice -> 0x%08x\n", g_d3ddev_obj_va);
+                LOG_DEBUG("win32-dx", "IDirect3D3::CreateDevice -> 0x%08x", g_d3ddev_obj_va);
                 stdcall_ret(c, 5, 0);
                 return true;
             }
@@ -1958,12 +1958,12 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t out = stdcall_arg(c, 3);
                 if (!g_d3ddev_obj_va) g_d3ddev_obj_va = create_com_object(c, COM_D3DDEV_BASE, 48);
                 if (out) mem_w32(c, out, g_d3ddev_obj_va);
-                printf("[win32-dx] IDirect3D3::CreateDevice -> 0x%08x\n", g_d3ddev_obj_va);
+                LOG_DEBUG("win32-dx", "IDirect3D3::CreateDevice -> 0x%08x", g_d3ddev_obj_va);
                 stdcall_ret(c, 5, 0);
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirect3D3::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirect3D3::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -2002,7 +2002,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 8: { /* EnumTextureFormats(this, lpd3dEnumPixelProc, lpArg) */
                 uint32_t cb_va  = stdcall_arg(c, 1);
                 uint32_t ctx_va = stdcall_arg(c, 2);
-                printf("[win32-dx] IDirect3DDevice3::EnumTextureFormats(cb=0x%08x, ctx=0x%08x)\n", cb_va, ctx_va);
+                LOG_DEBUG("win32-dx", "IDirect3DDevice3::EnumTextureFormats(cb=0x%08x, ctx=0x%08x)", cb_va, ctx_va);
                 if (cb_va) {
                     /* Report RGB565, ARGB1555, ARGB4444, ARGB8888 */
                     static const uint32_t fmts[][6] = {
@@ -2051,7 +2051,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 13: { uint32_t out = stdcall_arg(c, 1); if (out) mem_w32(c, out, g_d3dvp_obj_va); stdcall_ret(c, 2, 0); return true; }
             case 14: { /* SetRenderTarget */
                 static uint32_t s_srt_log = 0;
-                if (s_srt_log < 5) { s_srt_log++; printf("[win32-d3d] SetRenderTarget(surf=0x%08x)\n", stdcall_arg(c, 1)); }
+                if (s_srt_log < 5) { s_srt_log++; LOG_TRACE("win32-d3d", "SetRenderTarget(surf=0x%08x)", stdcall_arg(c, 1)); }
                 stdcall_ret(c, 3, 0);
                 return true;
             }
@@ -2081,7 +2081,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 24: stdcall_ret(c, 3, 0); return true; /* SetLightState */
             case 25: { /* SetTransform */
                 static uint32_t s_st_log = 0;
-                if (s_st_log < 3) { s_st_log++; printf("[win32-d3d] SetTransform(state=%u)\n", stdcall_arg(c, 1)); }
+                if (s_st_log < 3) { s_st_log++; LOG_TRACE("win32-d3d", "SetTransform(state=%u)", stdcall_arg(c, 1)); }
                 stdcall_ret(c, 3, 0);
                 return true;
             }
@@ -2133,7 +2133,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirect3DDevice3::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirect3DDevice3::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -2165,7 +2165,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 20: { /* Clear2(this, dwCount, lpRects, dwFlags, dwColor, dvZ, dwStencil) */
                 uint32_t flags   = stdcall_arg(c, 3);
                 static uint32_t s_clr_log = 0;
-                if (s_clr_log < 6) { s_clr_log++; printf("[win32-d3d] Clear2(flags=0x%x, col=0x%08x)\n", flags, stdcall_arg(c, 4)); }
+                if (s_clr_log < 6) { s_clr_log++; LOG_TRACE("win32-d3d", "Clear2(flags=0x%x, col=0x%08x)", flags, stdcall_arg(c, 4)); }
                 uint32_t col     = stdcall_arg(c, 4);
                 uint32_t z_bits  = stdcall_arg(c, 5);
                 float dvz = 1.0f;
@@ -2191,7 +2191,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirect3DViewport3::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirect3DViewport3::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -2241,8 +2241,8 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t src_surf = src_tex ? mem_r32(c, src_tex + 4) : 0;
                 static uint32_t load_logs = 0;
                 if (++load_logs <= 5) {
-                    printf("[win32-tex] Texture::Load(dst=0x%08x->0x%08x, src=0x%08x->0x%08x)\n",
-                           dst_tex, dst_surf, src_tex, src_surf);
+                    LOG_TRACE("win32-tex", "Texture::Load(dst=0x%08x->0x%08x, src=0x%08x->0x%08x)",
+                              dst_tex, dst_surf, src_tex, src_surf);
                 }
                 if (dst_surf && src_surf) {
                     uint32_t dp = mem_r32(c, dst_surf + 4);
@@ -2264,7 +2264,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 return true;
             }
             default:
-                fprintf(stderr, "[win32-dx] IDirect3DTexture2::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirect3DTexture2::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -2285,8 +2285,8 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t dev = create_com_object(c, COM_DIDEV_BASE, 32);
                 mem_w32(c, dev + 4, is_mouse);
                 if (out_dev) mem_w32(c, out_dev, dev);
-                printf("[win32-dx] IDirectInput::CreateDevice(%s) -> 0x%08x\n",
-                       is_mouse ? "Mouse" : "Keyboard", dev);
+                LOG_DEBUG("win32-dx", "IDirectInput::CreateDevice(%s) -> 0x%08x",
+                          is_mouse ? "Mouse" : "Keyboard", dev);
                 stdcall_ret(c, 4, 0);
                 return true;
             }
@@ -2295,7 +2295,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 6: stdcall_ret(c, 3, 0); return true; /* RunControlPanel */
             case 7: stdcall_ret(c, 3, 0); return true; /* Initialize */
             default:
-                fprintf(stderr, "[win32-dx] IDirectInput::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirectInput::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
@@ -2318,7 +2318,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t sz = stdcall_arg(c, 1);
                 uint32_t dst = stdcall_arg(c, 2);
                 static uint32_t s_gds_m = 0;
-                if ((sz == 16 || sz == 20) && s_gds_m < 5) { s_gds_m++; printf("[win32-di] Mouse GetDeviceState #%u (sz=%u)\n", s_gds_m, sz); }
+                if ((sz == 16 || sz == 20) && s_gds_m < 5) { s_gds_m++; LOG_TRACE("win32-di", "Mouse GetDeviceState #%u (sz=%u)", s_gds_m, sz); }
                 if (dst && (uint64_t)dst + sz <= c->mem_size) {
                     if (sz == 256) {
                         win32_input_copy_dik_state(c->mem + dst);
@@ -2346,7 +2346,7 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                 uint32_t flags  = stdcall_arg(c, 4);
                 bool is_mouse   = dev ? (mem_r32(c, dev + 4) != 0) : false;
                 static uint32_t s_gdd_log = 0;
-                if (s_gdd_log < 6) { s_gdd_log++; printf("[win32-di] GetDeviceData(mouse=%d, cb=%u, req=%u)\n", is_mouse, cb_obj, pcnt ? mem_r32(c, pcnt) : 0); }
+                if (s_gdd_log < 6) { s_gdd_log++; LOG_TRACE("win32-di", "GetDeviceData(mouse=%d, cb=%u, req=%u)", is_mouse, cb_obj, pcnt ? mem_r32(c, pcnt) : 0); }
                 uint32_t req    = pcnt ? mem_r32(c, pcnt) : 0;
                 if (cb_obj < 16) cb_obj = 16;
                 if (req > 64) req = 64;
@@ -2377,14 +2377,14 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
             case 17: stdcall_ret(c, 4, 0); return true; /* Initialize */
             case 25: stdcall_ret(c, 1, 0); return true; /* Poll */
             default:
-                fprintf(stderr, "[win32-dx] IDirectInputDevice::slot[%u] stub\n", slot);
+                LOG_WARN("win32-dx", "IDirectInputDevice::slot[%u] stub", slot);
                 stdcall_ret(c, 1, 0);
                 return true;
         }
     }
 
     /* Generic COM fallback (IDirectSound / Viewport) */
-    fprintf(stderr, "[win32-dx] Generic COM trampoline 0x%08x\n", target_va);
+    LOG_WARN("win32-dx", "Generic COM trampoline 0x%08x", target_va);
     stdcall_ret(c, 1, 0);
     return true;
 }

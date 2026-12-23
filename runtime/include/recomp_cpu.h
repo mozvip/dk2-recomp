@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "recomp_log.h"
+
 typedef struct CpuState {
     uint32_t eax, ecx, edx, ebx;
     uint32_t esp, ebp, esi, edi;

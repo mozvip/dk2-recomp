@@ -1,4 +1,5 @@
 #include "win32_hle.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 
 #include <SDL.h>
@@ -77,7 +78,7 @@ static bool ensure_sdl_audio(CpuState *c) {
     if (g_audio_dev != 0) return true;
     if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
-            fprintf(stderr, "[win32-audio] SDL_InitSubSystem(AUDIO) failed: %s\n", SDL_GetError());
+            LOG_ERROR("win32-audio", "SDL_InitSubSystem(AUDIO) failed: %s", SDL_GetError());
             return false;
         }
     }
@@ -90,11 +91,11 @@ static bool ensure_sdl_audio(CpuState *c) {
     want.callback = NULL; /* SDL_QueueAudio mode (thread-safe with single-threaded CpuState) */
     g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (!g_audio_dev) {
-        fprintf(stderr, "[win32-audio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        LOG_ERROR("win32-audio", "SDL_OpenAudioDevice failed: %s", SDL_GetError());
         return false;
     }
     SDL_PauseAudioDevice(g_audio_dev, 0);
-    printf("[win32-audio] SDL2 Audio opened (%d Hz, %d ch, S16LSB)\n", have.freq, have.channels);
+    LOG_INFO("win32-audio", "SDL2 Audio opened (%d Hz, %d ch, S16LSB)", have.freq, have.channels);
     return true;
 }
 
@@ -177,9 +178,9 @@ static bool channel_refill(CpuState *c, QMixChannel *mc, const QMixWave *w, uint
             int32_t a = s < 0 ? -s : s;
             if (a > peak) peak = a;
         }
-        printf("[win32-audio] Refill ch=%u req=%u has_more=%u cb_ret=%u peak=%d (%uHz %uch %ubit)\n",
-               ch, req, has_more, cb_ret, peak,
-               mc->rate ? mc->rate : (w->rate ? w->rate : QMIX_MIX_RATE),
+        LOG_TRACE("win32-audio", "Refill ch=%u req=%u has_more=%u cb_ret=%u peak=%d (%uHz %uch %ubit)",
+                  ch, req, has_more, cb_ret, peak,
+                  mc->rate ? mc->rate : (w->rate ? w->rate : QMIX_MIX_RATE),
                (w->channels == 2) ? 2u : 1u, w->bits);
     }
     return true;
@@ -326,8 +327,8 @@ void win32_audio_pump(CpuState *c) {
         static uint32_t s_audio_chunks = 0;
         s_audio_chunks++;
         if (s_audio_chunks == 1 || (s_audio_chunks % 50) == 0) {
-            printf("[win32-audio] Streamed %u PCM chunks (%u bytes queued)\n",
-                   s_audio_chunks, SDL_GetQueuedAudioSize(g_audio_dev));
+            LOG_TRACE("win32-audio", "Streamed %u PCM chunks (%u bytes queued)",
+                      s_audio_chunks, SDL_GetQueuedAudioSize(g_audio_dev));
         }
     }
     g_audio_pumping = false;
@@ -407,8 +408,8 @@ bool win32_dispatch_audio(CpuState *c, const char *dll, const char *name) {
                     static uint32_t s_open_logs = 0;
                     if (s_open_logs < 25) {
                         s_open_logs++;
-                        printf("[win32-audio] OpenWaveEx #%u -> 0x%08x (flags=0x%x cb=0x%08x user=0x%08x %uHz %uch %ubit)\n",
-                               s_open_logs, handle, stdcall_arg(c, 2), cb_va, user, g_waves[i].rate, g_waves[i].channels, g_waves[i].bits);
+                        LOG_DEBUG("win32-audio", "OpenWaveEx #%u -> 0x%08x (flags=0x%x cb=0x%08x user=0x%08x %uHz %uch %ubit)",
+                                  s_open_logs, handle, stdcall_arg(c, 2), cb_va, user, g_waves[i].rate, g_waves[i].channels, g_waves[i].bits);
                     }
                     break;
                 }
@@ -450,8 +451,8 @@ bool win32_dispatch_audio(CpuState *c, const char *dll, const char *name) {
             static uint32_t s_play_logs = 0;
             if (s_play_logs < 25) {
                 s_play_logs++;
-                printf("[win32-audio] PlayEx #%u(ch=%u, flags=0x%x, wave=0x%08x, loops=%u)\n",
-                       s_play_logs, ch, stdcall_arg(c, 2), hwave, stdcall_arg(c, 4));
+                LOG_DEBUG("win32-audio", "PlayEx #%u(ch=%u, flags=0x%x, wave=0x%08x, loops=%u)",
+                          s_play_logs, ch, stdcall_arg(c, 2), hwave, stdcall_arg(c, 4));
             }
         }
         stdcall_ret(c, 6, 0);
@@ -540,7 +541,7 @@ bool win32_dispatch_audio(CpuState *c, const char *dll, const char *name) {
         return true;
     }
 
-    fprintf(stderr, "[win32-audio] Unhandled %s!%s\n", dll, name);
+    LOG_WARN("win32-audio", "Unhandled %s!%s", dll, name);
     stdcall_ret(c, 0, 0);
     return true;
 }

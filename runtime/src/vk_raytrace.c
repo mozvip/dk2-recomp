@@ -1,4 +1,5 @@
 #include "vk_raytrace.h"
+#include "recomp_log.h"
 
 #include <SDL.h>
 #include <math.h>
@@ -542,7 +543,7 @@ bool vk_rt_init(const VkRtInitInfo *info, uint32_t swap_w, uint32_t swap_h) {
 
     if (!pfn_GetASBuildSizes || !pfn_CreateAS || !pfn_DestroyAS ||
         !pfn_CmdBuildAS || !pfn_GetASAddr || !pfn_GetBufAddr) {
-        fprintf(stderr, "[vk-rt] Missing RT device function pointers\n");
+        LOG_WARN("vk-rt", "Missing RT device function pointers");
         return false;
     }
 
@@ -872,8 +873,8 @@ bool vk_rt_init(const VkRtInitInfo *info, uint32_t swap_w, uint32_t swap_h) {
 
     rt_update_descriptors();
     g_rt_ready = true;
-    printf("[vk-rt] Phase 2 Path Tracing initialized (BLAS: %u tris, %u lights, SVGF half-res %ux%u)\n",
-           VK_RT_MAX_TRIS, VK_RT_MAX_LIGHTS, rw, rh);
+    LOG_INFO("vk-rt", "Phase 2 Path Tracing initialized (BLAS: %u tris, %u lights, SVGF half-res %ux%u)",
+             VK_RT_MAX_TRIS, VK_RT_MAX_LIGHTS, rw, rh);
     return true;
 }
 

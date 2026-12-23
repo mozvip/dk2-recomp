@@ -1,5 +1,6 @@
 #include "win32_hle.h"
 #include "recomp_controller.h"
+#include "recomp_log.h"
 
 #include <SDL.h>
 #include <libavcodec/avcodec.h>
@@ -63,16 +64,16 @@ void win32_play_movie(CpuState *c, uint32_t path_va) {
         snprintf(fallback, sizeof(fallback), "Data\\Movies\\%s", base);
         win32_resolve_guest_path(fallback, host_path, sizeof(host_path));
         if (access(host_path, R_OK) != 0) {
-            fprintf(stderr, "[movie] Not found: '%s' (tried '%s')\n", guest_path, host_path);
+            LOG_WARN("movie", "Not found: '%s' (tried '%s')", guest_path, host_path);
             return;
         }
     }
 
-    printf("[movie] Playing '%s'\n", host_path);
+    LOG_INFO("movie", "Playing '%s'", host_path);
 
     AVFormatContext *fmt = NULL;
     if (avformat_open_input(&fmt, host_path, NULL, NULL) < 0) {
-        fprintf(stderr, "[movie] avformat_open_input failed for '%s'\n", host_path);
+        LOG_ERROR("movie", "avformat_open_input failed for '%s'", host_path);
         return;
     }
     if (avformat_find_stream_info(fmt, NULL) < 0) {

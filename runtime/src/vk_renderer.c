@@ -1,5 +1,6 @@
 #include "vk_renderer.h"
 #include "vk_raytrace.h"
+#include "recomp_log.h"
 #include "recomp_overlay.h"
 #include "win32_hle.h"
 
@@ -1542,7 +1543,7 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
 
     unsigned int ext_cnt = 0;
     if (!SDL_Vulkan_GetInstanceExtensions(g_vk_win, &ext_cnt, NULL) || ext_cnt == 0) {
-        fprintf(stderr, "[vk] SDL_Vulkan_GetInstanceExtensions failed: %s\n", SDL_GetError());
+        LOG_ERROR("vk", "SDL_Vulkan_GetInstanceExtensions failed: %s", SDL_GetError());
         return false;
     }
     const char **exts = (const char **)malloc(sizeof(const char *) * ext_cnt);
@@ -1572,19 +1573,19 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     VkResult res = vkCreateInstance(&ici, NULL, &g_inst);
     free(exts);
     if (res != VK_SUCCESS) {
-        fprintf(stderr, "[vk] vkCreateInstance failed (%d)\n", res);
+        LOG_ERROR("vk", "vkCreateInstance failed (%d)", res);
         return false;
     }
 
     if (!SDL_Vulkan_CreateSurface(g_vk_win, g_inst, &g_surface)) {
-        fprintf(stderr, "[vk] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+        LOG_ERROR("vk", "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
         return false;
     }
 
     uint32_t dev_cnt = 0;
     vkEnumeratePhysicalDevices(g_inst, &dev_cnt, NULL);
     if (dev_cnt == 0) {
-        fprintf(stderr, "[vk] No Vulkan physical devices found\n");
+        LOG_ERROR("vk", "No Vulkan physical devices found");
         return false;
     }
     VkPhysicalDevice devs[16];
@@ -1618,7 +1619,7 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
         }
     }
     if (g_phys == VK_NULL_HANDLE) {
-        fprintf(stderr, "[vk] No suitable graphics+present GPU found\n");
+        LOG_ERROR("vk", "No suitable graphics+present GPU found");
         return false;
     }
 
@@ -1659,8 +1660,8 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     else if (req_msaa >= 2 && (sc & VK_SAMPLE_COUNT_2_BIT)) g_msaa_samples = VK_SAMPLE_COUNT_2_BIT;
     else                                                     g_msaa_samples = VK_SAMPLE_COUNT_1_BIT;
 
-    printf("[vk] Quality: %ux MSAA, %.0fx Anisotropic Filtering\n",
-           (unsigned)g_msaa_samples, g_max_aniso);
+    LOG_INFO("vk", "Quality: %ux MSAA, %.0fx Anisotropic Filtering",
+             (unsigned)g_msaa_samples, g_max_aniso);
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -1703,7 +1704,7 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
         dci.pNext = &v12_feats;
     }
     if (vkCreateDevice(g_phys, &dci, NULL, &g_dev) != VK_SUCCESS) {
-        fprintf(stderr, "[vk] vkCreateDevice failed\n");
+        LOG_ERROR("vk", "vkCreateDevice failed");
         return false;
     }
     vkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
@@ -1784,13 +1785,13 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     if (g_rt_supported) {
         VkRtInitInfo rti = { g_phys, g_dev, g_qfam, g_queue, g_cmd_pool };
         if (!vk_rt_init(&rti, g_cur_fb_w, g_cur_fb_h)) {
-            fprintf(stderr, "[vk] Hardware RT init failed; continuing without RT\n");
+            LOG_WARN("vk", "Hardware RT init failed; continuing without RT");
             g_rt_supported = false;
         }
     }
 
     if (!create_swapchain_objects(true)) {
-        fprintf(stderr, "[vk] Failed to create swapchain\n");
+        LOG_ERROR("vk", "Failed to create swapchain");
         return false;
     }
 
@@ -1876,8 +1877,8 @@ bool vk_renderer_init(void *sdl_window, uint32_t fb_w, uint32_t fb_h) {
     vk_renderer_upload_texture(0, 1, 1, &white, false);
     g_next_tex_id = 1;
 
-    printf("[vk] Initialized Vulkan renderer on %s (%s, %ux%u)\n",
-           g_gpu_name, g_api_ver, g_swap_ext.width, g_swap_ext.height);
+    LOG_INFO("vk", "Initialized Vulkan renderer on %s (%s, %ux%u)",
+             g_gpu_name, g_api_ver, g_swap_ext.width, g_swap_ext.height);
     return true;
 }
 
@@ -2745,7 +2746,7 @@ void vk_renderer_end_and_present(bool vsync, VkOverlayRenderFn overlay_cb, void 
                 free(row);
             }
             fclose(fp);
-            printf("[vk] Saved screenshot to %s (%ux%u)\n", screenshot_ppm_path, w, h);
+            LOG_INFO("vk", "Saved screenshot to %s (%ux%u)", screenshot_ppm_path, w, h);
         }
         vkUnmapMemory(g_dev, shot_mem);
         vkDestroyBuffer(g_dev, shot_buf, NULL);

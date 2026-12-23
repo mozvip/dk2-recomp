@@ -226,7 +226,19 @@ fn run_play(game_dir: &str, args: &[String]) -> i32 {
     cmd.arg("--game-dir").arg(game_dir);
 
     let mut renderer = "vulkan";
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--log-level" && i + 1 < args.len() {
+            cmd.arg("--log-level").arg(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if let Some(lvl) = a.strip_prefix("--log-level=") {
+            cmd.arg(format!("--log-level={lvl}"));
+            i += 1;
+            continue;
+        }
         match a.as_str() {
             "--vulkan" => renderer = "vulkan",
             "--opengl" => renderer = "opengl",
@@ -277,6 +289,7 @@ fn run_play(game_dir: &str, args: &[String]) -> i32 {
             }
             _ => {}
         }
+        i += 1;
     }
 
     if renderer == "opengl" {

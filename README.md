@@ -136,6 +136,7 @@ cmake --build build -j$(nproc)
 | Option / Env Var | Default | Description |
 |---|---|---|
 | `--game-dir <path>` | — | Path to your Dungeon Keeper 2 installation directory |
+| `--log-level <level>` / `DK2_LOG_LEVEL=<level>` | `info` | Minimum log level (`trace`, `debug`, `info`, `warn`, `error`, `off`) |
 | `--vulkan` / `DK2_RENDERER=vulkan` | Vulkan | Use the native Vulkan renderer (default, falls back to OpenGL if unavailable) |
 | `--opengl` / `DK2_RENDERER=opengl` | — | Force the OpenGL renderer |
 | `-nomovies` / `DK2_NOMOVIES=1` | Movies on | Skip intro / briefing cinematics |
