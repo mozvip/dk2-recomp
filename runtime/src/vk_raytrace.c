@@ -1308,10 +1308,10 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         if (fabsf(v0->rhw - 1.0f) < 1e-4f &&
             fabsf(v1->rhw - 1.0f) < 1e-4f &&
             fabsf(v2->rhw - 1.0f) < 1e-4f) continue;
-        /* For translucent water batches, only accept genuine DK2 water triangles (v.a ~ 0.70) */
-        if (is_water && !(v0->a > 0.62f && v0->a < 0.78f &&
-                          v1->a > 0.62f && v1->a < 0.78f &&
-                          v2->a > 0.62f && v2->a < 0.78f)) continue;
+        /* For translucent water batches, only accept genuine DK2 water triangles (v.a ~ 0.68..0.70) */
+        if (is_water && !(v0->a > 0.58f && v0->a < 0.82f &&
+                          v1->a > 0.58f && v1->a < 0.82f &&
+                          v2->a > 0.58f && v2->a < 0.82f)) continue;
 
         float p[3][3], vp[3][3];
         const VkDk2Vertex *vv[3] = { v0, v1, v2 };
@@ -1325,17 +1325,6 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
             p[k][2] = m[6] * vx + m[7] * vy + m[8] * vz;
         }
 
-        if (is_water) {
-            /* Reject camera-facing translucent billboards (constant view Z) from RT water */
-            float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
-            float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
-            float nvx = ve1y * ve2z - ve1z * ve2y;
-            float nvy = ve1z * ve2x - ve1x * ve2z;
-            float nvz = ve1x * ve2y - ve1y * ve2x;
-            float nvlen2 = nvx * nvx + nvy * nvy + nvz * nvz;
-            if (nvlen2 < 1e-12f || nvz * nvz > (0.985f * 0.985f) * nvlen2) continue;
-        }
-
         float e1x = p[1][0] - p[0][0], e1y = p[1][1] - p[0][1], e1z = p[1][2] - p[0][2];
         float e2x = p[2][0] - p[0][0], e2y = p[2][1] - p[0][1], e2z = p[2][2] - p[0][2];
         float nx = e1y * e2z - e1z * e2y;
@@ -1346,15 +1335,20 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         float inv_n = 1.0f / sqrtf(nlen2);
         nx *= inv_n; ny *= inv_n; nz *= inv_n;
 
-        /* Only accept horizontal water planes and snap their normal to exact cardinal world-up */
+        /* DK2 world-up is strictly Z; keep all water triangles in a confirmed water batch
+         * (including steep top-down camera pitches and sine-wave tilts) and snap normal to +-Z. */
         if (is_water) {
-            float ax = fabsf(nx), ay = fabsf(ny), az = fabsf(nz);
-            if (ay >= ax && ay >= az && ay > 0.80f) {
-                nx = 0.0f; ny = (ny >= 0.0f) ? 1.0f : -1.0f; nz = 0.0f;
-            } else if (az >= ax && az >= ay && az > 0.80f) {
+            if (fabsf(m[8]) < 0.85f && fabsf(nz) < 0.985f) {
+                float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
+                float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
+                float nvx = ve1y * ve2z - ve1z * ve2y;
+                float nvy = ve1z * ve2x - ve1x * ve2z;
+                float nvz = ve1x * ve2y - ve1y * ve2x;
+                float nvlen2 = nvx * nvx + nvy * nvy + nvz * nvz;
+                if (nvlen2 < 1e-12f || nvz * nvz > (0.992f * 0.992f) * nvlen2) continue;
+            }
+            if (fabsf(nz) > 0.70f) {
                 nx = 0.0f; ny = 0.0f; nz = (nz >= 0.0f) ? 1.0f : -1.0f;
-            } else if (ax > 0.80f) {
-                nx = (nx >= 0.0f) ? 1.0f : -1.0f; ny = 0.0f; nz = 0.0f;
             } else {
                 continue;
             }

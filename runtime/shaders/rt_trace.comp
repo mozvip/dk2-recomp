@@ -459,11 +459,12 @@ void main() {
             // Output DEMODULATED irradiance (lighting only) so temporal + spatial denoising
             // never blurs HD textures; post_composite remodulates with native full-res albedo.
             vec3 ambient = vec3(0.06, 0.055, 0.065) * ao;
-            vec3 direct  = direct_sum * pc.params0.w * 0.85;
-            vec3 fill    = hit_vcol * (0.28 * ao);
-            float alb_luma = max(dot(hd_albedo, vec3(0.299, 0.587, 0.114)), 0.22);
-            vec3 irrad   = clamp(ambient + fill + direct + gi + (refl_sum / alb_luma), vec3(0.0), vec3(8.0));
-            float vcol_l = clamp(dot(hit_vcol, vec3(0.299, 0.587, 0.114)), 0.14, 1.35);
+            vec3 direct  = direct_sum * (pc.params0.w * (is_water ? 0.45 : 0.85));
+            vec3 fill    = hit_vcol * ((is_water ? 0.42 : 0.28) * ao);
+            float alb_luma = max(dot(hd_albedo, vec3(0.299, 0.587, 0.114)), is_water ? 0.55 : 0.22);
+            vec3 irrad   = clamp(ambient + fill + direct + gi * (is_water ? 0.65 : 1.0) + (refl_sum / alb_luma),
+                                 vec3(0.0), vec3(is_water ? 3.5 : 8.0));
+            float vcol_l = clamp(dot(hit_vcol, vec3(0.299, 0.587, 0.114)), is_water ? 0.25 : 0.14, 1.35);
             out_val = vec4(irrad, vcol_l);
         }
     } else {

@@ -79,8 +79,9 @@ typedef struct {
     float    fog_color[4];
     uint32_t state_bits[4];
     float    pbr_params[4];   /* x=bump, y=spec, z=has_nrm, w=fb_aspect */
-    float    water_params[4]; /* x=strength (0=off), y=time_sec, z=0, w=0 */
-    float    water_up[4];     /* xyz=flat water plane normal in v_vpos space, w=1 if valid */
+    float    water_params[4]; /* x=strength (0=off), y=time_sec, z=inv_k, w=has_world_basis */
+    float    water_wx[4];     /* xyz=world X covector in v_vpos space, w=cam_pos.x */
+    float    water_wy[4];     /* xyz=world Y covector in v_vpos space, w=cam_pos.y */
 } VkPushConstants;
 
 typedef struct {
@@ -96,6 +97,8 @@ typedef struct {
     float           avg_rgb[3]; /* Average albedo for RT bounce/reflection shading */
     bool            is_emissive;/* Heuristic emissive flag (lava/fire) for RT GI */
     bool            has_alpha;  /* Texture has transparent cutout regions (sprites/icons/flowers) */
+    bool            has_color;  /* Texture has non-black RGB pixels (excludes pure-black shadow decals) */
+    uint8_t         opaque_color_mask[128]; /* 32x32 UV grid: bit=1 iff opaque (a>215) & non-black (rgb>10) */
     VkDescriptorSet sets[4]; /* [wrap_u * 2 + wrap_v] */
 } VkTexSlot;
 
@@ -621,24 +624,43 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
 
     upload_image_rgba(slot->image, w, h, mips, rgba, is_reuse);
 
-    /* Compute fast subsampled average RGB, transparency, & lava/fire emissive hint for RT */
+    /* Compute 2D grid-sampled average RGB, non-black presence, transparency, emissive hint,
+     * and a 32x32 UV opaque-color bitmap (for exact water-vs-shadow classification even inside
+     * mixed sprite/water atlases). Sampling a 32x32 2D grid avoids 1D stride column-0 aliasing
+     * and covers every sub-tile cleanly in <1 microsecond. */
     {
-        uint32_t total = w * h;
-        uint32_t step = (total > 256u) ? (total / 256u) : 1u;
         double sr = 0.0, sg = 0.0, sb = 0.0;
         uint32_t cnt = 0;
         uint32_t sampled = 0;
         uint32_t trans_cnt = 0;
-        for (uint32_t i = 0; i < total; i += step) {
-            uint32_t px = rgba[i];
-            uint32_t a = (px >> 24) & 0xFFu;
-            sampled++;
-            if (a < 128u) trans_cnt++;
-            if (a < 32u) continue;
-            sr += (double)(px & 0xFFu);
-            sg += (double)((px >> 8) & 0xFFu);
-            sb += (double)((px >> 16) & 0xFFu);
-            cnt++;
+        uint32_t max_ch = 0;
+        memset(slot->opaque_color_mask, 0, sizeof(slot->opaque_color_mask));
+        for (uint32_t sy = 0; sy < 32u; sy++) {
+            uint32_t py = (uint32_t)(((uint64_t)(sy * 2u + 1u) * h) / 64u);
+            if (py >= h) py = h - 1u;
+            const uint32_t *row = rgba + (size_t)py * w;
+            for (uint32_t sx = 0; sx < 32u; sx++) {
+                uint32_t px_x = (uint32_t)(((uint64_t)(sx * 2u + 1u) * w) / 64u);
+                if (px_x >= w) px_x = w - 1u;
+                uint32_t px = row[px_x];
+                uint32_t a = (px >> 24) & 0xFFu;
+                sampled++;
+                if (a < 128u) trans_cnt++;
+                if (a < 32u) continue;
+                uint32_t r = px & 0xFFu;
+                uint32_t g = (px >> 8) & 0xFFu;
+                uint32_t b = (px >> 16) & 0xFFu;
+                uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                if (m > max_ch) max_ch = m;
+                if (a > 215u && m > 10u) {
+                    uint32_t bit = sy * 32u + sx;
+                    slot->opaque_color_mask[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+                }
+                sr += (double)r;
+                sg += (double)g;
+                sb += (double)b;
+                cnt++;
+            }
         }
         if (cnt > 0u) {
             double inv = 1.0 / ((double)cnt * 255.0);
@@ -648,6 +670,7 @@ uint32_t vk_renderer_upload_texture(uint32_t existing_id, uint32_t w, uint32_t h
         } else {
             slot->avg_rgb[0] = slot->avg_rgb[1] = slot->avg_rgb[2] = 0.5f;
         }
+        slot->has_color = (max_ch > 10u);
         slot->has_alpha = (sampled > 0u && trans_cnt * 20u > sampled);
         slot->is_emissive = (slot->avg_rgb[0] > 0.52f &&
                              slot->avg_rgb[0] > slot->avg_rgb[2] * 2.1f &&
@@ -2153,9 +2176,7 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     bool is_std_alpha_blend = st->alpha_blend && st->src_blend == 5u && st->dst_blend == 6u;
     bool enh = g_recomp_cfg.enhancements_enabled;
     bool is_additive = st->alpha_blend && (st->dst_blend == 2u /* D3DBLEND_ONE */);
-    bool tex_non_black = (g_textures[tid].avg_rgb[0] > 0.04f ||
-                          g_textures[tid].avg_rgb[1] > 0.04f ||
-                          g_textures[tid].avg_rgb[2] > 0.04f);
+    bool tex_non_black = g_textures[tid].has_color;
     bool is_water_cand = enh && !is_2d_hud && g_recomp_cfg.vk_water_enabled &&
                          (g_recomp_cfg.vk_water_strength > 0.001f) &&
                          st->use_tex && st->z_enable && !st->z_write &&
@@ -2189,24 +2210,39 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
     pc.state_bits[2] = is_2d_hud ? 1u : 0u;
     pc.state_bits[3] = (st->alpha_blend ? 1u : 0u) | (is_std_alpha_blend ? 2u : 0u);
 
-    /* Identify genuine horizontal water planes geometrically (rejecting camera-facing
-     * translucent billboards/sprites that share v.a ~ 0.70, while accepting water frames
-     * packed onto mixed 128x128 atlases that also contain alpha-cutout tiles). */
+    /* Identify genuine horizontal DK2 water planes geometrically + by UV texel mask:
+     * DK2's world-up axis is strictly +Z (normal ~ (0, 0, +-1)). Checking the 32x32 UV
+     * opaque-color bitmap excludes pure-black / semi-transparent creature shadow decals
+     * even when packed in a shared sprite atlas, while billboard rejection is guarded so
+     * horizontal water is never dropped at steep/top-down RTS camera pitches. */
     if (is_water_cand && topo_idx == 0u && out_cnt >= 3u && g_cur_cam.valid && st->fb_h > 0u) {
         uint64_t tw0 = g_vk_prof_enabled ? SDL_GetPerformanceCounter() : 0;
         const VkDk2Vertex *wtris = cpu_verts;
+        const VkTexSlot *tslot = &g_textures[tid];
         const float *m = g_cur_cam.rot;
         const float inv_ps = 1.0f / g_cur_cam.proj_scale;
+        const bool check_billboard = (fabsf(m[8]) < 0.85f);
         uint32_t num_tris = out_cnt / 3u;
         for (uint32_t t = 0; t < num_tris; t++) {
             const VkDk2Vertex *v0 = &wtris[t * 3u + 0u];
             const VkDk2Vertex *v1 = &wtris[t * 3u + 1u];
             const VkDk2Vertex *v2 = &wtris[t * 3u + 2u];
-            if (!(v0->a > 0.62f && v0->a < 0.78f &&
-                  v1->a > 0.62f && v1->a < 0.78f &&
-                  v2->a > 0.62f && v2->a < 0.78f)) continue;
+            if (!(v0->a > 0.58f && v0->a < 0.82f &&
+                  v1->a > 0.58f && v1->a < 0.82f &&
+                  v2->a > 0.58f && v2->a < 0.82f)) continue;
             if (v0->rhw <= 1e-5f || v1->rhw <= 1e-5f || v2->rhw <= 1e-5f) continue;
             if (v0->rhw > 1e5f   || v1->rhw > 1e5f   || v2->rhw > 1e5f)   continue;
+
+            /* Reject triangles whose UV centroid falls on black/transparent shadow texels */
+            float uc = (v0->u + v1->u + v2->u) * (1.0f / 3.0f);
+            float vc = (v0->v + v1->v + v2->v) * (1.0f / 3.0f);
+            uc -= floorf(uc);
+            vc -= floorf(vc);
+            uint32_t sx = (uint32_t)(uc * 32.0f) & 31u;
+            uint32_t sy = (uint32_t)(vc * 32.0f) & 31u;
+            uint32_t bit = sy * 32u + sx;
+            if ((tslot->opaque_color_mask[bit >> 3] & (uint8_t)(1u << (bit & 7u))) == 0u) continue;
+
             float vp[3][3], wp[3][3];
             const VkDk2Vertex *vv[3] = { v0, v1, v2 };
             for (int k = 0; k < 3; k++) {
@@ -2218,14 +2254,6 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
                 wp[k][1] = m[3] * vx + m[4] * vy + m[5] * vz;
                 wp[k][2] = m[6] * vx + m[7] * vy + m[8] * vz;
             }
-            /* Reject camera-facing billboards (constant view Z => |nv.z| / |nv| ~ 1.0) */
-            float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
-            float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
-            float nvx = ve1y * ve2z - ve1z * ve2y;
-            float nvy = ve1z * ve2x - ve1x * ve2z;
-            float nvz = ve1x * ve2y - ve1y * ve2x;
-            float nvlen = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
-            if (nvlen < 1e-6f || fabsf(nvz) > 0.985f * nvlen) continue;
 
             float e1x = wp[1][0] - wp[0][0], e1y = wp[1][1] - wp[0][1], e1z = wp[1][2] - wp[0][2];
             float e2x = wp[2][0] - wp[0][0], e2y = wp[2][1] - wp[0][1], e2z = wp[2][2] - wp[0][2];
@@ -2234,24 +2262,32 @@ void vk_renderer_draw_primitives(const VkDk2DrawState *st, const VkDk2Vertex *ve
             float nz = e1x * e2y - e1y * e2x;
             float nlen = sqrtf(nx * nx + ny * ny + nz * nz);
             if (nlen < 1e-6f) continue;
-            float ax = fabsf(nx), ay = fabsf(ny), az = fabsf(nz);
-            int axis = (ay >= ax && ay >= az) ? 1 : ((az >= ax && az >= ay) ? 2 : 0);
-            float dom = (axis == 1) ? ay : ((axis == 2) ? az : ax);
-            if (dom > 0.80f * nlen) {
+
+            /* Reject camera-facing billboards only at angled pitches and non-flat world normals */
+            if (check_billboard && fabsf(nz) < 0.985f * nlen) {
+                float ve1x = vp[1][0] - vp[0][0], ve1y = vp[1][1] - vp[0][1], ve1z = vp[1][2] - vp[0][2];
+                float ve2x = vp[2][0] - vp[0][0], ve2y = vp[2][1] - vp[0][1], ve2z = vp[2][2] - vp[0][2];
+                float nvx = ve1y * ve2z - ve1z * ve2y;
+                float nvy = ve1z * ve2x - ve1x * ve2z;
+                float nvz = ve1x * ve2y - ve1y * ve2x;
+                float nvlen = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
+                if (nvlen < 1e-6f || fabsf(nvz) > 0.992f * nvlen) continue;
+            }
+
+            /* DK2 world-up is strictly Z; horizontal water (even with sine waves) has |nz| > 0.75 */
+            if (fabsf(nz) > 0.75f * nlen) {
                 is_water_batch = true;
-                /* Row `axis` of m (= R^T) is the world cardinal axis in camera view space;
-                 * convert covector to dk2.vert v_vpos space: (vx/k, -vy/k, -vz) */
-                float k = g_cur_cam.proj_scale / (0.5f * (float)st->fb_h);
-                float ux =  m[axis * 3 + 0] * k;
-                float uy = -m[axis * 3 + 1] * k;
-                float uz = -m[axis * 3 + 2];
-                float ulen = sqrtf(ux * ux + uy * uy + uz * uz);
-                if (ulen > 1e-6f) {
-                    pc.water_up[0] = ux / ulen;
-                    pc.water_up[1] = uy / ulen;
-                    pc.water_up[2] = uz / ulen;
-                    pc.water_up[3] = 1.0f;
-                }
+                float inv_k = (0.5f * (float)st->fb_h) * inv_ps;
+                pc.water_params[2] = inv_k;
+                pc.water_params[3] = 1.0f;
+                pc.water_wx[0] =  m[0] * inv_k;
+                pc.water_wx[1] = -m[1] * inv_k;
+                pc.water_wx[2] = -m[2];
+                pc.water_wx[3] = g_cur_cam.pos[0];
+                pc.water_wy[0] =  m[3] * inv_k;
+                pc.water_wy[1] = -m[4] * inv_k;
+                pc.water_wy[2] = -m[5];
+                pc.water_wy[3] = g_cur_cam.pos[1];
                 break;
             }
         }

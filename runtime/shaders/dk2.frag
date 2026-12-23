@@ -16,8 +16,9 @@ layout(push_constant) uniform PC {
     vec4  fog_color;
     uvec4 state_bits;
     vec4  pbr_params;   // x=bump_strength, y=spec_strength, z=has_normal, w=fb_aspect
-    vec4  water_params; // x=water_strength, y=time_sec
-    vec4  water_up;     // xyz=flat water plane normal in v_vpos space, w=1 if valid
+    vec4  water_params; // x=water_strength, y=time_sec, z=inv_k, w=has_world_basis
+    vec4  water_wx;     // xyz=world X covector in v_vpos space, w=cam_pos.x
+    vec4  water_wy;     // xyz=world Y covector in v_vpos space, w=cam_pos.y
 } pc;
 
 vec3 pick_rgb(uint arg, vec4 tex) {
@@ -205,87 +206,82 @@ void main() {
         }
     }
 
-    /* Realistic procedural animated water (domain-warped FBM ripples, physical Fresnel,
-     * subtle caustics, and crisp torch specular glints).
+    /* Realistic procedural animated water (world-locked domain-warped FBM ripples,
+     * physical Fresnel, subtle caustics, and crisp torch specular glints).
      * Triggered on DK2's translucent water surface pass (SRC_ALPHA/INV_SRC_ALPHA, z_write=0,
-     * v_col.a ~ 0.70, opaque non-black texels — excludes black creature shadows & UI). */
+     * v_col.a ~ 0.68..0.70, opaque non-black texels — excludes black creature shadows & UI). */
     if (use_tex && pc.water_params.x > 0.001 &&
-        v_col.a > 0.62 && v_col.a < 0.78 &&
+        v_col.a > 0.58 && v_col.a < 0.82 &&
         tex_cached.a > 0.85 &&
         max(tex_cached.r, max(tex_cached.g, tex_cached.b)) > 0.04) {
-        vec3 dp1  = dFdx(v_vpos);
-        vec3 dp2  = dFdy(v_vpos);
-        vec3 Nraw = cross(dp1, dp2);
-        float nlen2 = dot(Nraw, Nraw);
-        if (nlen2 > 1e-12 || pc.water_up.w > 0.5) {
-            vec3 N = (pc.water_up.w > 0.5) ? normalize(pc.water_up.xyz) : (Nraw * inversesqrt(nlen2));
-            vec3 V = normalize(-v_vpos);
-            if (dot(N, V) < 0.0) N = -N;
+        float t  = pc.water_params.y;
+        float ws = pc.water_params.x;
 
-            // Build seam-free orthonormal tangent frame directly from geometric normal N
-            // (avoids 1-pixel dFdx(v_uv) spikes along UV tile wrap boundaries)
-            vec3 up_ref = (abs(N.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-            vec3 T = normalize(cross(up_ref, N));
-            vec3 B = cross(N, T);
-            mat3 TBN = mat3(T, B, N);
+        vec2 plane_p;
+        vec3 V_w;
+        if (pc.water_params.w > 0.5) {
+            // Exact world-space horizontal coordinates & view vector (invariant to camera pitch/pan/rotate)
+            float rx = dot(pc.water_wx.xyz, v_vpos);
+            float ry = dot(pc.water_wy.xyz, v_vpos);
+            vec2 world_xy = vec2(rx + pc.water_wx.w, ry + pc.water_wy.w);
+            plane_p = world_xy * 2.15;
 
-            float t  = pc.water_params.y;
-            float ws = pc.water_params.x;
-
-            // Rock-solid isotropic 3D water coordinates directly from v_vpos
-            // (independent of per-triangle normal wobble, balanced X vs Y/Z so ripples are round, not stretched)
-            vec2 plane_p = vec2(v_vpos.x * 0.85, v_vpos.z * 1.45 + v_vpos.y * 1.25) * 1.45 + pc.water_params.zw;
-
-            // Balanced, ultra-gentle opposing ripple layers (zero net current -> calm subterranean pool)
-            vec2 plane_p_rot = vec2(-plane_p.y, plane_p.x);
-            vec3 wA = water_fbm_d(plane_p, t * 0.045);
-            vec3 wB = water_fbm_d(plane_p_rot * 1.11 + vec2(13.7, 29.3), -t * 0.045);
-
-            float wave_h = (wA.x + wB.x) * 0.5;
-            vec2 slope = (wA.yz + wB.yz) * (0.45 * ws);
-            vec3 Nw = normalize(TBN * normalize(vec3(-slope.x, -slope.y, 1.0)));
-
-            // Deep, glassy subterranean water tint (no baked-in low-res tile grid from u_tex)
-            vec3 deep_water    = vec3(0.015, 0.085, 0.105);
-            vec3 shallow_water = vec3(0.045, 0.165, 0.195);
-            vec3 water_body = mix(deep_water, shallow_water, smoothstep(0.28, 0.74, wave_h)) * v_col.rgb;
-
-            // Delicate, subtle caustic filaments (no bright white smears)
-            float ridge = 1.0 - abs(wA.x - wB.x) * 2.6;
-            float caustics = pow(clamp(ridge, 0.0, 1.0), 7.5) * 0.18 * clamp(ws, 0.0, 1.5);
-            water_body += vec3(0.08, 0.24, 0.26) * v_col.rgb * caustics;
-
-            // Local light direction tilted toward nearby DK2 torches/vertex lighting
-            float v_luma = dot(v_col.rgb, vec3(0.299, 0.587, 0.114));
-            vec2 lgrad = vec2(dFdx(v_luma), -dFdy(v_luma)) * 14.0;
-            float lglen = length(lgrad);
-            if (lglen > 0.55) lgrad *= (0.55 / lglen);
-            vec3 L1 = normalize(vec3(0.22 + lgrad.x, 0.54 + lgrad.y, 0.81));
-            vec3 L2 = normalize(vec3(-0.32, 0.36, 0.88));
-
-            // Physical Schlick Fresnel for water (F0 = 0.02, power = 5)
-            float ndv = max(dot(Nw, V), 0.0);
-            float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-
-            // Dark moody cavern reflection tinted by local vertex lighting
-            vec3 R = reflect(-V, Nw);
-            float sky_grad = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-            vec3 env_refl = mix(vec3(0.02, 0.06, 0.08), v_col.rgb * vec3(0.22, 0.34, 0.35), sky_grad);
-            water_body = mix(water_body, env_refl, clamp(fresnel * 0.75, 0.0, 0.72));
-
-            // Subtle, tinted glassy specular highlights on wave crests (reduced white glare)
-            vec3 H1 = normalize(L1 + V);
-            vec3 H2 = normalize(L2 + V);
-            float spec = pow(max(dot(Nw, H1), 0.0), 140.0) * 0.60 +
-                         pow(max(dot(Nw, H2), 0.0),  95.0) * 0.22 +
-                         pow(max(dot(Nw, H1), 0.0),  36.0) * 0.06;
-            vec3 spec_col = mix(vec3(0.55, 0.78, 0.82), v_col.rgb * 0.95, 0.55);
-            water_body += spec_col * spec * (0.25 + fresnel * 1.2) * clamp(ws, 0.0, 1.8);
-
-            col.rgb = water_body;
-            // Clear when looking down into riverbed, glossy & opaque at grazing angles
-            col.a   = clamp(mix(0.36, 0.82, fresnel), 0.30, 0.84);
+            float inv_k = pc.water_params.z;
+            vec3 p_view = vec3(v_vpos.x * inv_k, -v_vpos.y * inv_k, -v_vpos.z);
+            float len2 = dot(p_view, p_view);
+            float rz = -sqrt(max(len2 - rx * rx - ry * ry, 0.0));
+            V_w = normalize(vec3(-rx, -ry, -rz));
+        } else {
+            plane_p = vec2(v_vpos.x * 0.85, v_vpos.z * 1.45 + v_vpos.y * 1.25) * 1.45;
+            V_w = vec3(0.0, -0.5, 0.866);
         }
+
+        // Balanced, ultra-gentle opposing ripple layers (zero net current -> calm subterranean pool)
+        vec2 plane_p_rot = vec2(-plane_p.y, plane_p.x);
+        vec3 wA = water_fbm_d(plane_p, t * 0.055);
+        vec3 wB = water_fbm_d(plane_p_rot * 1.11 + vec2(13.7, 29.3), -t * 0.055);
+
+        float wave_h = (wA.x + wB.x) * 0.5;
+        vec2 slope = (wA.yz + wB.yz) * (0.42 * ws);
+        // World-space rippled normal (+Z is DK2 world up — never flips or glitches top-down)
+        vec3 Nw = normalize(vec3(-slope.x, -slope.y, 1.0));
+
+        // Deep, glassy subterranean water tint (no baked-in low-res tile grid from u_tex)
+        vec3 deep_water    = vec3(0.015, 0.085, 0.105);
+        vec3 shallow_water = vec3(0.048, 0.170, 0.200);
+        vec3 water_body = mix(deep_water, shallow_water, smoothstep(0.26, 0.74, wave_h)) * v_col.rgb;
+
+        // Delicate, subtle caustic filaments
+        float ridge = 1.0 - abs(wA.x - wB.x) * 2.6;
+        float caustics = pow(clamp(ridge, 0.0, 1.0), 7.0) * 0.22 * clamp(ws, 0.0, 1.5);
+        water_body += vec3(0.08, 0.25, 0.28) * v_col.rgb * caustics;
+
+        // World-space angled overhead lights (avoid top-down headlamp glare while giving crisp wave glints)
+        vec3 L1 = normalize(vec3(0.38, 0.48, 0.79));
+        vec3 L2 = normalize(vec3(-0.46, -0.28, 0.84));
+
+        // Physical Schlick Fresnel for water (F0 = 0.02, power = 5)
+        float ndv = max(dot(Nw, V_w), 0.0);
+        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+
+        // Dark moody cavern reflection tinted by local vertex lighting
+        vec3 R = reflect(-V_w, Nw);
+        float sky_grad = clamp(R.z * 0.5 + 0.5, 0.0, 1.0);
+        vec3 env_refl = mix(vec3(0.018, 0.055, 0.075), v_col.rgb * vec3(0.20, 0.32, 0.34), sky_grad);
+        water_body = mix(water_body, env_refl, clamp(fresnel * 0.75, 0.0, 0.72));
+
+        // Crisp glassy specular highlights on wave crests (world-space, pitch-invariant)
+        vec3 H1 = normalize(L1 + V_w);
+        vec3 H2 = normalize(L2 + V_w);
+        float spec = pow(max(dot(Nw, H1), 0.0), 140.0) * 0.65 +
+                     pow(max(dot(Nw, H2), 0.0),  95.0) * 0.24 +
+                     pow(max(dot(Nw, H1), 0.0),  40.0) * 0.05;
+        vec3 spec_col = mix(vec3(0.55, 0.80, 0.85), v_col.rgb * 0.95, 0.55);
+        water_body += spec_col * spec * (0.28 + fresnel * 1.2) * clamp(ws, 0.0, 1.8);
+
+        col.rgb = water_body;
+        // Clear when looking down into riverbed, glossy & opaque at grazing angles
+        col.a   = clamp(mix(0.54, 0.86, fresnel), 0.48, 0.88);
     }
 
     if (pc.fog_color.a > 0.5) {
