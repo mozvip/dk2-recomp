@@ -4,6 +4,7 @@ mod checks;
 mod cli;
 mod config;
 mod runner;
+mod updater;
 
 use checks::{find_lifter_binary, recomp_binary_name, ProjectStatus};
 use config::{
@@ -11,7 +12,11 @@ use config::{
 };
 use eframe::egui;
 use runner::{RunnerMsg, StepCmd, TaskRunner};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use updater::{
+    format_bytes, installed_version, is_git_checkout, restart_launcher, UpdateComparison,
+    UpdateManager, UpdateState, RELEASES_PAGE_URL,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -24,6 +29,7 @@ struct Dk2LauncherApp {
     cfg: LauncherConfig,
     status: ProjectStatus,
     runner: TaskRunner,
+    updater: UpdateManager,
     tab: Tab,
     logs: Vec<String>,
     last_banner: Option<(bool, String)>,
@@ -35,13 +41,19 @@ impl Dk2LauncherApp {
         apply_dk2_style(&cc.egui_ctx);
         let cfg = LauncherConfig::load();
         let status = ProjectStatus::refresh(&cfg.repo_dir, &cfg.game_dir);
+        let mut updater = UpdateManager::default();
+        if cfg.check_updates_on_startup {
+            updater.check_for_updates(Path::new(&cfg.repo_dir), true);
+        }
+        let welcome_ver = installed_version(Path::new(status_repo_str(&status, &cfg.repo_dir)));
         Self {
             cfg,
             status,
             runner: TaskRunner::default(),
+            updater,
             tab: Tab::Play,
             logs: vec![
-                "Welcome to the Dungeon Keeper 2 Recomp Launcher.".into(),
+                format!("Welcome to the Dungeon Keeper 2 Recomp Launcher ({welcome_ver})."),
                 "Select your DK2 installation folder, click 'Build Everything' once, then hit Play!".into(),
             ],
             last_banner: None,
@@ -213,7 +225,8 @@ impl Dk2LauncherApp {
         self.runner.start_pipeline(vec![step]);
     }
 
-    fn ui_header(&mut self, ui: &mut egui::Ui) {
+    fn ui_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let current_ver = installed_version(Path::new(&self.cfg.repo_dir));
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -223,9 +236,9 @@ impl Dk2LauncherApp {
                         .color(egui::Color32::from_rgb(242, 178, 68)),
                 );
                 ui.label(
-                    egui::RichText::new(
-                        "Static x86-to-C11 Recompiler  •  Vulkan / Ray Tracing / Path Tracing",
-                    )
+                    egui::RichText::new(format!(
+                        "{current_ver}  •  Static x86-to-C11 Recompiler  •  Vulkan / Ray Tracing / Path Tracing"
+                    ))
                     .size(12.0)
                     .color(egui::Color32::from_rgb(175, 162, 148)),
                 );
@@ -249,8 +262,50 @@ impl Dk2LauncherApp {
                             .color(egui::Color32::from_rgb(245, 195, 95)),
                     );
                 } else {
-                    if ui.button("↻ Refresh Status").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.updater.is_installing(),
+                            egui::Button::new("↻ Refresh Status"),
+                        )
+                        .clicked()
+                    {
                         self.refresh_status();
+                    }
+
+                    if let Some(rel) = self.updater.available_release().cloned() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("⬆ Update ({})", rel.tag_name))
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(155, 86, 22)),
+                            )
+                            .on_hover_text("Click to show/install the latest GitHub release")
+                            .clicked()
+                        {
+                            self.updater.dismissed = false;
+                        }
+                    } else if matches!(self.updater.state, UpdateState::Checking { silent: false }) {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Checking...")
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(200, 185, 165)),
+                        );
+                    } else if !self.updater.is_installing() {
+                        if ui
+                            .add_enabled(
+                                !matches!(self.updater.state, UpdateState::Checking { .. }),
+                                egui::Button::new("⟳ Check Updates"),
+                            )
+                            .on_hover_text("Check GitHub for the latest dk2-recomp release")
+                            .clicked()
+                        {
+                            self.updater
+                                .check_for_updates(Path::new(&self.cfg.repo_dir), false);
+                        }
                     }
                 }
             });
@@ -263,6 +318,8 @@ impl Dk2LauncherApp {
             ui.selectable_value(&mut self.tab, Tab::Console, "🖥 Build & Console");
         });
         ui.separator();
+
+        self.ui_update_banner(ui, ctx);
 
         if let Some((ok, msg)) = &self.last_banner {
             let color = if *ok {
@@ -278,8 +335,377 @@ impl Dk2LauncherApp {
         }
     }
 
+    fn ui_update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.updater.dismissed {
+            return;
+        }
+
+        let current_ver = installed_version(Path::new(&self.cfg.repo_dir));
+        let is_git = is_git_checkout(Path::new(&self.cfg.repo_dir));
+        let can_install = !self.runner.is_running() && self.status.repo_ok;
+
+        enum Action {
+            None,
+            StartInstall(updater::ReleaseInfo),
+            Cancel,
+            Dismiss,
+            Retry,
+            Restart(PathBuf),
+            ToggleNotes,
+            OpenUrl(String),
+        }
+
+        let mut action = Action::None;
+
+        match &self.updater.state {
+            UpdateState::Idle | UpdateState::Checking { .. } => return,
+            UpdateState::UpToDate { silent: true, .. }
+            | UpdateState::Error { silent: true, .. } => return,
+
+            UpdateState::Available { latest } => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(46, 33, 20))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(242, 178, 68),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let size_info = if is_git {
+                                "git checkout".to_string()
+                            } else if let Some(a) = &latest.asset {
+                                format_bytes(a.size)
+                            } else {
+                                "manual download".to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "⬆ New release available: {} (current: {current_ver} • {size_info})",
+                                    latest.tag_name
+                                ))
+                                .strong()
+                                .color(egui::Color32::from_rgb(248, 205, 110)),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                                    action = Action::Dismiss;
+                                }
+                                if ui.small_button("GitHub ↗").clicked() {
+                                    action = Action::OpenUrl(latest.html_url.clone());
+                                }
+                                if !latest.body.trim().is_empty()
+                                    && ui
+                                        .small_button(if self.updater.show_notes {
+                                            "Hide Notes"
+                                        } else {
+                                            "Notes"
+                                        })
+                                        .clicked()
+                                {
+                                    action = Action::ToggleNotes;
+                                }
+                                let install_allowed =
+                                    can_install && (is_git || latest.asset.is_some());
+                                if ui
+                                    .add_enabled(
+                                        install_allowed,
+                                        egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "⬇ Update to {}",
+                                                latest.tag_name
+                                            ))
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(148, 52, 24)),
+                                    )
+                                    .on_hover_text(if is_git {
+                                        "Fetch tags, update git checkout, and rebuild launcher & lifter"
+                                    } else {
+                                        "Download and install the latest release in place (preserves saves, generated/ & textures/)"
+                                    })
+                                    .clicked()
+                                {
+                                    action = Action::StartInstall(latest.clone());
+                                }
+                            });
+                        });
+
+                        if self.updater.show_notes && !latest.body.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            let date = latest
+                                .published_at
+                                .split('T')
+                                .next()
+                                .filter(|d| !d.is_empty());
+                            let header = match date {
+                                Some(d) => format!("{} ({d})", latest.name),
+                                None => latest.name.clone(),
+                            };
+                            ui.label(
+                                egui::RichText::new(header)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(242, 178, 68)),
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(110.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(latest.body.trim())
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(220, 212, 200)),
+                                    );
+                                });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            UpdateState::Downloading {
+                latest,
+                downloaded,
+                total,
+            } => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(38, 28, 22))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(242, 178, 68),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let text = if *total > 0 {
+                                let pct = (*downloaded as f64 / *total as f64 * 100.0).min(100.0);
+                                format!(
+                                    "Downloading {} — {} / {} ({:.0}%)",
+                                    latest.tag_name,
+                                    format_bytes(*downloaded),
+                                    format_bytes(*total),
+                                    pct
+                                )
+                            } else {
+                                format!(
+                                    "Downloading {} — {}",
+                                    latest.tag_name,
+                                    format_bytes(*downloaded)
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(245, 195, 95)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Cancel").clicked() {
+                                    action = Action::Cancel;
+                                }
+                            });
+                        });
+                        let frac = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(ui.available_width())
+                                .animate(true),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+
+            UpdateState::Installing { latest, stage } => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(38, 28, 22))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(242, 178, 68),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Updating to {} — {stage}",
+                                    latest.tag_name
+                                ))
+                                .strong()
+                                .color(egui::Color32::from_rgb(245, 195, 95)),
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            UpdateState::Done {
+                new_version,
+                restart_exe,
+            } => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(22, 44, 28))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(115, 220, 125),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "✔ Updated to {new_version}! Restart the launcher, then rebuild dk2_recomp."
+                                ))
+                                .strong()
+                                .color(egui::Color32::from_rgb(130, 235, 140)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    action = Action::Dismiss;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("↻ Restart Launcher")
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(46, 125, 62)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Action::Restart(restart_exe.clone());
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            UpdateState::UpToDate {
+                latest,
+                comparison,
+                silent: false,
+            } => {
+                let msg = match comparison {
+                    UpdateComparison::Ahead => format!(
+                        "Up to date — running {current_ver} (ahead of latest release {})",
+                        latest.tag_name
+                    ),
+                    UpdateComparison::Unknown => format!(
+                        "Current build: {current_ver} • Latest GitHub release: {}",
+                        latest.tag_name
+                    ),
+                    _ => format!("You are up to date ({current_ver})."),
+                };
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(22, 38, 26))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(115, 220, 125),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("✔ {msg}"))
+                                    .color(egui::Color32::from_rgb(130, 225, 140)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    action = Action::Dismiss;
+                                }
+                                if *comparison == UpdateComparison::Unknown
+                                    && can_install
+                                    && (is_git || latest.asset.is_some())
+                                    && ui
+                                        .small_button(format!("Install {}", latest.tag_name))
+                                        .clicked()
+                                {
+                                    action = Action::StartInstall(latest.clone());
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            UpdateState::Error {
+                message,
+                silent: false,
+            } => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(52, 22, 22))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(235, 105, 90),
+                    ))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("✖ Update error: {message}"))
+                                    .color(egui::Color32::from_rgb(245, 130, 115)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    action = Action::Dismiss;
+                                }
+                                if ui.small_button("GitHub ↗").clicked() {
+                                    action = Action::OpenUrl(RELEASES_PAGE_URL.to_string());
+                                }
+                                if ui.small_button("Retry").clicked() {
+                                    action = Action::Retry;
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        }
+
+        match action {
+            Action::None => {}
+            Action::StartInstall(rel) => {
+                self.updater
+                    .start_update(PathBuf::from(&self.cfg.repo_dir), rel);
+            }
+            Action::Cancel => {
+                self.updater.cancel();
+            }
+            Action::Dismiss => {
+                self.updater.dismissed = true;
+            }
+            Action::Retry => {
+                self.updater
+                    .check_for_updates(Path::new(&self.cfg.repo_dir), false);
+            }
+            Action::ToggleNotes => {
+                self.updater.show_notes = !self.updater.show_notes;
+            }
+            Action::OpenUrl(url) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            Action::Restart(exe) => match restart_launcher(&exe) {
+                Ok(()) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => {
+                    self.last_banner = Some((false, e));
+                }
+            },
+        }
+    }
+
     fn ui_play_tab(&mut self, ui: &mut egui::Ui) {
-        let busy = self.runner.is_running();
+        let busy = self.runner.is_running() || self.updater.is_installing();
 
         full_width_group(ui, |ui| {
             ui.label(
@@ -420,16 +846,24 @@ impl Dk2LauncherApp {
                     "Not lifted yet — click 'Build Everything'"
                 },
             );
-            status_row(
-                ui,
-                self.status.binary_ok,
-                "Native binary (build/dk2_recomp)",
-                if self.status.binary_ok {
-                    "Built & ready to play"
-                } else {
-                    "Not compiled yet — click 'Build Everything'"
-                },
-            );
+            if self.status.binary_ok && self.status.binary_outdated {
+                status_row_warn(
+                    ui,
+                    "Native binary (build/dk2_recomp)",
+                    "Outdated after runtime update — click 'Rebuild C/Vulkan Binary' or 'Build Everything'",
+                );
+            } else {
+                status_row(
+                    ui,
+                    self.status.binary_ok,
+                    "Native binary (build/dk2_recomp)",
+                    if self.status.binary_ok {
+                        "Built & ready to play"
+                    } else {
+                        "Not compiled yet — click 'Build Everything'"
+                    },
+                );
+            }
 
             ui.add_space(4.0);
             egui::CollapsingHeader::new(if self.status.all_deps_ok() {
@@ -730,6 +1164,40 @@ impl Dk2LauncherApp {
                         changed |= ui.radio_value(&mut self.cfg.use_clang, false, "GCC").changed();
                     });
                 });
+
+                ui.add_space(8.0);
+
+                full_width_group(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Updates")
+                            .strong()
+                            .color(egui::Color32::from_rgb(242, 178, 68)),
+                    );
+                    let current_ver = installed_version(Path::new(&self.cfg.repo_dir));
+                    ui.label(format!("Installed version: {current_ver}"));
+                    changed |= ui
+                        .checkbox(
+                            &mut self.cfg.check_updates_on_startup,
+                            "Automatically check for GitHub release updates on startup",
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.updater.is_busy(),
+                                egui::Button::new("⟳ Check for Updates Now"),
+                            )
+                            .clicked()
+                        {
+                            self.updater
+                                .check_for_updates(Path::new(&self.cfg.repo_dir), false);
+                        }
+                        if ui.button("Open GitHub Releases ↗").clicked() {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(RELEASES_PAGE_URL));
+                        }
+                    });
+                });
             });
 
         if changed {
@@ -794,12 +1262,23 @@ impl eframe::App for Dk2LauncherApp {
             }
         }
 
-        if self.runner.is_running() {
+        let (upd_logs, upd_done) = self.updater.poll();
+        for line in upd_logs {
+            self.logs.push(line);
+            if self.logs.len() > 4000 {
+                self.logs.drain(0..500);
+            }
+        }
+        if upd_done {
+            self.refresh_status();
+        }
+
+        if self.runner.is_running() || self.updater.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            self.ui_header(ui);
+            self.ui_header(ui, ctx);
             ui.add_space(4.0);
             match self.tab {
                 Tab::Play => self.ui_play_tab(ui),
@@ -874,6 +1353,24 @@ fn status_row(ui: &mut egui::Ui, ok: bool, label: &str, detail: &str) {
     });
 }
 
+fn status_row_warn(ui: &mut egui::Ui, label: &str, detail: &str) {
+    ui.horizontal(|ui| {
+        let color = egui::Color32::from_rgb(245, 195, 85);
+        ui.label(egui::RichText::new("⚠").strong().color(color));
+        ui.label(egui::RichText::new(label).strong());
+        ui.label(egui::RichText::new("—").weak());
+        ui.label(egui::RichText::new(detail).color(color));
+    });
+}
+
+fn status_repo_str<'a>(status: &ProjectStatus, repo_dir: &'a str) -> &'a str {
+    if status.repo_ok {
+        repo_dir
+    } else {
+        ""
+    }
+}
+
 fn apply_dk2_style(ctx: &egui::Context) {
     ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
     ctx.set_theme(egui::Theme::Dark);
@@ -918,6 +1415,8 @@ fn prepend_msys2_path() {
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     prepend_msys2_path();
+
+    updater::cleanup_old_binary();
 
     if let Some(code) = cli::maybe_run_cli() {
         std::process::exit(code);

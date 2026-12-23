@@ -1,14 +1,33 @@
 use crate::checks::{find_lifter_binary, recomp_binary_name};
 use crate::config::{detect_repo_root, find_data_dir, find_dk2_exe};
+use crate::updater::{
+    self, compare_versions, fetch_latest_release, format_bytes, install_update, installed_version,
+    UpdateComparison, UpdateProgress,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 
-/// Returns `Some(exit_code)` if a headless CLI subcommand (`--prepare` or `--play`) was handled,
-/// or `None` to proceed with launching the GUI.
+/// Returns `Some(exit_code)` if a headless CLI subcommand (`--prepare`, `--play`, `--check-update`,
+/// `--update`, or `--version`) was handled, or `None` to proceed with launching the GUI.
 pub fn maybe_run_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return None;
+    }
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("dk2-launcher {}", updater::CURRENT_VERSION);
+        return Some(0);
+    }
+
+    if args.iter().any(|a| a == "--check-update") {
+        return Some(run_check_update());
+    }
+
+    if args.iter().any(|a| a == "--update") {
+        let force = args.iter().any(|a| a == "--force");
+        return Some(run_update(force));
     }
 
     if let Some(game_dir) = extract_flag_value(&args, "--prepare") {
@@ -21,6 +40,104 @@ pub fn maybe_run_cli() -> Option<i32> {
     }
 
     None
+}
+
+fn run_check_update() -> i32 {
+    let repo_dir = detect_repo_root().unwrap_or_default();
+    let current = installed_version(&repo_dir);
+    match fetch_latest_release() {
+        Ok(rel) => {
+            match compare_versions(&current, &rel.tag_name) {
+                UpdateComparison::UpdateAvailable => {
+                    println!(
+                        "Update available: {} -> {} ({})",
+                        current, rel.tag_name, rel.html_url
+                    );
+                }
+                UpdateComparison::UpToDate => {
+                    println!("Up to date ({current}).");
+                }
+                UpdateComparison::Ahead => {
+                    println!(
+                        "Current build ({current}) is ahead of latest release ({}).",
+                        rel.tag_name
+                    );
+                }
+                UpdateComparison::Unknown => {
+                    println!(
+                        "Current version: {current}; latest GitHub release: {} ({})",
+                        rel.tag_name, rel.html_url
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Failed to check for updates: {e}");
+            1
+        }
+    }
+}
+
+fn run_update(force: bool) -> i32 {
+    let Some(repo_dir) = detect_repo_root() else {
+        eprintln!(
+            "Could not locate dk2-recomp install directory (missing CMakeLists.txt / runtime/)."
+        );
+        return 1;
+    };
+    let current = installed_version(&repo_dir);
+    let release = match fetch_latest_release() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Failed to fetch latest release: {e}");
+            return 1;
+        }
+    };
+
+    let cmp = compare_versions(&current, &release.tag_name);
+    if !force && matches!(cmp, UpdateComparison::UpToDate | UpdateComparison::Ahead) {
+        println!(
+            "Already up to date (current: {current}, latest: {}). Pass --force to reinstall.",
+            release.tag_name
+        );
+        return 0;
+    }
+
+    println!("Updating dk2-recomp: {current} -> {}...", release.tag_name);
+    let cancel = AtomicBool::new(false);
+    let mut last_pct: u64 = 101;
+    let mut on_progress = |p: UpdateProgress| match p {
+        UpdateProgress::Downloading { downloaded, total } => {
+            if total > 0 {
+                let pct = (downloaded * 100) / total;
+                if pct != last_pct && (pct % 10 == 0 || pct == 100) {
+                    last_pct = pct;
+                    println!(
+                        "Downloading: {} / {} ({pct}%)",
+                        format_bytes(downloaded),
+                        format_bytes(total)
+                    );
+                }
+            }
+        }
+        UpdateProgress::Stage(s) => println!("{s}"),
+        UpdateProgress::Log(_) => {}
+    };
+
+    match install_update(&repo_dir, &release, &cancel, &mut on_progress) {
+        Ok(outcome) => {
+            println!(
+                "Successfully updated to {}! Run 'dk2-launcher --prepare=<game_dir>' or open the launcher to rebuild dk2_recomp.",
+                outcome.new_version
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Update failed: {e}");
+            1
+        }
+    }
 }
 
 fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {

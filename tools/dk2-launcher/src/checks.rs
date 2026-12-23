@@ -1,6 +1,8 @@
 use crate::config::{find_data_dir, find_dk2_exe, is_repo_root};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct DepStatus {
@@ -16,6 +18,7 @@ pub struct ProjectStatus {
     pub data_ok: bool,
     pub lifted_ok: bool,
     pub binary_ok: bool,
+    pub binary_outdated: bool,
     pub has_clang: bool,
     pub has_gcc: bool,
     pub deps: Vec<DepStatus>,
@@ -74,7 +77,9 @@ impl ProjectStatus {
         };
         let data_ok = !game_dir.is_empty() && find_data_dir(game);
         let lifted_ok = repo_ok && repo.join("generated").join("recomp_tables.c").is_file();
-        let binary_ok = repo_ok && repo.join("build").join(recomp_binary_name()).is_file();
+        let bin_path = repo.join("build").join(recomp_binary_name());
+        let binary_ok = repo_ok && bin_path.is_file();
+        let binary_outdated = binary_ok && is_binary_outdated(repo, &bin_path);
 
         let has_clang = check_cmd("clang", &["--version"]).is_some();
         let has_gcc = check_cmd("gcc", &["--version"]).is_some();
@@ -134,6 +139,7 @@ impl ProjectStatus {
             data_ok,
             lifted_ok,
             binary_ok,
+            binary_outdated,
             has_clang,
             has_gcc,
             deps,
@@ -183,4 +189,39 @@ fn pkg_dep(label: &'static str, pkg: &str) -> DepStatus {
             detail: format!("pkg-config '{pkg}' missing"),
         },
     }
+}
+
+fn is_binary_outdated(repo: &Path, bin_path: &Path) -> bool {
+    let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+
+    for file in ["CMakeLists.txt", "VERSION"] {
+        if let Ok(mtime) = fs::metadata(repo.join(file)).and_then(|m| m.modified()) {
+            if mtime > bin_mtime {
+                return true;
+            }
+        }
+    }
+
+    dir_has_newer_file(&repo.join("runtime"), bin_mtime)
+}
+
+fn dir_has_newer_file(dir: &Path, threshold: SystemTime) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_has_newer_file(&path, threshold) {
+                return true;
+            }
+        } else if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) {
+            if mtime > threshold {
+                return true;
+            }
+        }
+    }
+    false
 }

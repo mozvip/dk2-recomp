@@ -72,6 +72,8 @@ jobs:
 
       - name: Build dk2-launcher (release)
         working-directory: tools/dk2-launcher
+        env:
+          DK2_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: cargo build --release
 
       - name: Package binaries (Unix)
@@ -87,6 +89,9 @@ jobs:
           cp "README.md" "$STAGE/"
           cp -r "runtime" "$STAGE/"
           cp -r "third_party" "$STAGE/"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            printf '%s\n' "${{ github.ref_name }}" > "$STAGE/VERSION"
+          fi
           chmod +x "$STAGE/dk2-lifter" "$STAGE/dk2-launcher"
           tar -czf "${STAGE}.tar.gz" -C "$STAGE" .
 
@@ -103,6 +108,9 @@ jobs:
           Copy-Item "README.md" "$stage/"
           Copy-Item -Recurse "runtime" "$stage/"
           Copy-Item -Recurse "third_party" "$stage/"
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            Set-Content -Path "$stage/VERSION" -Value "${{ github.ref_name }}" -NoNewline
+          }
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
 
       - name: Upload build artifacts

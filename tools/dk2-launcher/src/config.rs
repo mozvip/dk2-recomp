@@ -62,6 +62,9 @@ pub struct LauncherConfig {
     /* Build */
     pub build_type: String,
     pub use_clang: bool,
+
+    /* Updates */
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for LauncherConfig {
@@ -94,6 +97,7 @@ impl Default for LauncherConfig {
             no_audio: false,
             build_type: "RelWithDebInfo".to_string(),
             use_clang: true,
+            check_updates_on_startup: true,
         }
     }
 }
