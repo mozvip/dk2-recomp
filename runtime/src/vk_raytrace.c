@@ -1,5 +1,6 @@
 #include "vk_raytrace.h"
 
+#include <SDL.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,11 +89,10 @@ typedef struct {
 } RtImage;
 
 typedef struct {
-    /* Host-visible per-frame geometry, metadata, lights, and camera UBO */
+    /* Host-visible staging buffers for per-frame geometry, metadata, lights, and camera UBO */
     VkBuffer        pos_buf;
     VkDeviceMemory  pos_mem;
     float          *pos_mapped;
-    VkDeviceAddress pos_addr;
 
     VkBuffer        meta_buf;
     VkDeviceMemory  meta_mem;
@@ -101,6 +101,17 @@ typedef struct {
     VkBuffer        light_buf;
     VkDeviceMemory  light_mem;
     RtLight        *light_mapped;
+
+    /* Device-local VRAM buffers read by BLAS build and rt_trace.comp */
+    VkBuffer        pos_dev_buf;
+    VkDeviceMemory  pos_dev_mem;
+    VkDeviceAddress pos_dev_addr;
+
+    VkBuffer        meta_dev_buf;
+    VkDeviceMemory  meta_dev_mem;
+
+    VkBuffer        light_dev_buf;
+    VkDeviceMemory  light_dev_mem;
 
     VkBuffer        cam_ubo_buf;
     VkDeviceMemory  cam_ubo_mem;
@@ -151,6 +162,7 @@ static bool             g_prev_full_pt    = false;
 static RtTrackedLight   g_tracked_lights[VK_RT_MAX_LIGHTS];
 static uint32_t         g_tracked_light_count = 0;
 static float            g_prev_time_sec   = -1.0f;
+static double           g_last_lights_cpu_ms = 0.0;
 
 static VkImageView      g_scene_view      = VK_NULL_HANDLE;
 static VkSampler        g_scene_sampler   = VK_NULL_HANDLE;
@@ -345,8 +357,8 @@ static void rt_update_descriptors(void) {
         asw.accelerationStructureCount = 1;
         asw.pAccelerationStructures = &rf->tlas;
 
-        VkDescriptorBufferInfo bi_meta  = { rf->meta_buf,  0, VK_WHOLE_SIZE };
-        VkDescriptorBufferInfo bi_light = { rf->light_buf, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo bi_meta  = { rf->meta_dev_buf,  0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo bi_light = { rf->light_dev_buf, 0, VK_WHOLE_SIZE };
         VkDescriptorImageInfo  ii_raw   = { VK_NULL_HANDLE, g_rt_raw.view,  VK_IMAGE_LAYOUT_GENERAL };
         VkDescriptorImageInfo  ii_gbuf  = { VK_NULL_HANDLE, g_rt_gbuf.view, VK_IMAGE_LAYOUT_GENERAL };
         VkDescriptorImageInfo  ii_scene = {
@@ -682,7 +694,7 @@ bool vk_rt_init(const VkRtInitInfo *info, uint32_t swap_w, uint32_t swap_h) {
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
     };
     blas_bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    blas_bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    blas_bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     blas_bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     blas_bgi.geometryCount = 1;
     blas_bgi.pGeometries = &blas_geom;
@@ -730,23 +742,39 @@ bool vk_rt_init(const VkRtInitInfo *info, uint32_t swap_w, uint32_t swap_h) {
         VkDeviceSize light_bytes = (VkDeviceSize)VK_RT_MAX_LIGHTS * sizeof(RtLight);
 
         if (!rt_create_buffer(pos_bytes,
-                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              true, &rf->pos_buf, &rf->pos_mem, &rf->pos_addr)) return false;
+                              false, &rf->pos_buf, &rf->pos_mem, NULL)) return false;
         vkMapMemory(g_info.dev, rf->pos_mem, 0, pos_bytes, 0, (void **)&rf->pos_mapped);
 
+        if (!rt_create_buffer(pos_bytes,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              true, &rf->pos_dev_buf, &rf->pos_dev_mem, &rf->pos_dev_addr)) return false;
+
         if (!rt_create_buffer(meta_bytes,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                               false, &rf->meta_buf, &rf->meta_mem, NULL)) return false;
         vkMapMemory(g_info.dev, rf->meta_mem, 0, meta_bytes, 0, (void **)&rf->meta_mapped);
 
+        if (!rt_create_buffer(meta_bytes,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              false, &rf->meta_dev_buf, &rf->meta_dev_mem, NULL)) return false;
+
         if (!rt_create_buffer(light_bytes,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                               false, &rf->light_buf, &rf->light_mem, NULL)) return false;
         vkMapMemory(g_info.dev, rf->light_mem, 0, light_bytes, 0, (void **)&rf->light_mapped);
+
+        if (!rt_create_buffer(light_bytes,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              false, &rf->light_dev_buf, &rf->light_dev_mem, NULL)) return false;
 
         if (!rt_create_buffer(sizeof(RtCamUBO),
                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -911,12 +939,18 @@ void vk_rt_shutdown(void) {
         if (rf->pos_mapped)     vkUnmapMemory(g_info.dev, rf->pos_mem);
         if (rf->pos_buf)        vkDestroyBuffer(g_info.dev, rf->pos_buf, NULL);
         if (rf->pos_mem)        vkFreeMemory(g_info.dev, rf->pos_mem, NULL);
+        if (rf->pos_dev_buf)    vkDestroyBuffer(g_info.dev, rf->pos_dev_buf, NULL);
+        if (rf->pos_dev_mem)    vkFreeMemory(g_info.dev, rf->pos_dev_mem, NULL);
         if (rf->meta_mapped)    vkUnmapMemory(g_info.dev, rf->meta_mem);
         if (rf->meta_buf)       vkDestroyBuffer(g_info.dev, rf->meta_buf, NULL);
         if (rf->meta_mem)       vkFreeMemory(g_info.dev, rf->meta_mem, NULL);
+        if (rf->meta_dev_buf)   vkDestroyBuffer(g_info.dev, rf->meta_dev_buf, NULL);
+        if (rf->meta_dev_mem)   vkFreeMemory(g_info.dev, rf->meta_dev_mem, NULL);
         if (rf->light_mapped)   vkUnmapMemory(g_info.dev, rf->light_mem);
         if (rf->light_buf)      vkDestroyBuffer(g_info.dev, rf->light_buf, NULL);
         if (rf->light_mem)      vkFreeMemory(g_info.dev, rf->light_mem, NULL);
+        if (rf->light_dev_buf)  vkDestroyBuffer(g_info.dev, rf->light_dev_buf, NULL);
+        if (rf->light_dev_mem)  vkFreeMemory(g_info.dev, rf->light_dev_mem, NULL);
         if (rf->cam_ubo_mapped) vkUnmapMemory(g_info.dev, rf->cam_ubo_mem);
         if (rf->cam_ubo_buf)    vkDestroyBuffer(g_info.dev, rf->cam_ubo_buf, NULL);
         if (rf->cam_ubo_mem)    vkFreeMemory(g_info.dev, rf->cam_ubo_mem, NULL);
@@ -1330,16 +1364,17 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
         float *pdst = rf->pos_mapped + (size_t)idx * 9u;
         memcpy(pdst, p, 9u * sizeof(float));
 
-        RtTriMeta *md = &rf->meta_mapped[idx];
-        md->nrm_flags[0] = nx;
-        md->nrm_flags[1] = ny;
-        md->nrm_flags[2] = nz;
-        md->nrm_flags[3] = flags_f;
+        RtTriMeta md;
+        md.nrm_flags[0] = nx;
+        md.nrm_flags[1] = ny;
+        md.nrm_flags[2] = nz;
+        md.nrm_flags[3] = flags_f;
 
         /* Pack lit vertex color into rgb, and unlit texture albedo into a channels */
-        md->col0[0] = v0->r * tr; md->col0[1] = v0->g * tg; md->col0[2] = v0->b * tb; md->col0[3] = tr;
-        md->col1[0] = v1->r * tr; md->col1[1] = v1->g * tg; md->col1[2] = v1->b * tb; md->col1[3] = tg;
-        md->col2[0] = v2->r * tr; md->col2[1] = v2->g * tg; md->col2[2] = v2->b * tb; md->col2[3] = tb;
+        md.col0[0] = v0->r * tr; md.col0[1] = v0->g * tg; md.col0[2] = v0->b * tb; md.col0[3] = tr;
+        md.col1[0] = v1->r * tr; md.col1[1] = v1->g * tg; md.col1[2] = v1->b * tb; md.col1[3] = tg;
+        md.col2[0] = v2->r * tr; md.col2[1] = v2->g * tg; md.col2[2] = v2->b * tb; md.col2[3] = tb;
+        memcpy(&rf->meta_mapped[idx], &md, sizeof(md));
 
         /* Also spawn clustered area lights slightly above emissive lava surfaces */
         if (is_emissive) {
@@ -1365,20 +1400,53 @@ void vk_rt_push_triangles(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t 
     }
 }
 
-bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTraceParams *params) {
+bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTraceParams *params,
+                           VkQueryPool ts_pool, uint32_t ts_base) {
     if (!g_rt_ready || !params) return false;
     RtFrame *rf = &g_rt_frames[frame_idx % VK_RT_MAX_FRAMES];
     g_last_tri_count = rf->tri_count;
     if (!rf->cam.valid || rf->tri_count == 0u) {
         g_last_light_cnt = 0;
+        g_last_lights_cpu_ms = 0.0;
         g_has_prev_cam = false;
         g_tracked_light_count = 0;
         g_prev_time_sec = -1.0f;
         return false;
     }
 
+    uint64_t tl0 = SDL_GetPerformanceCounter();
     rt_stabilize_lights(rf, params->time_sec);
+    uint64_t tl1 = SDL_GetPerformanceCounter();
+    uint64_t freq = SDL_GetPerformanceFrequency();
+    g_last_lights_cpu_ms = freq ? ((double)(tl1 - tl0) * 1000.0 / (double)freq) : 0.0;
     g_last_light_cnt = rf->light_count;
+
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, ts_base + 0u);
+    }
+
+    /* 0. Upload active RT geometry, metadata, and light slices into DEVICE_LOCAL VRAM */
+    {
+        VkBufferCopy c_pos = { 0, 0, (VkDeviceSize)rf->tri_count * 9u * sizeof(float) };
+        vkCmdCopyBuffer(cmd, rf->pos_buf, rf->pos_dev_buf, 1, &c_pos);
+
+        VkBufferCopy c_meta = { 0, 0, (VkDeviceSize)rf->tri_count * sizeof(RtTriMeta) };
+        vkCmdCopyBuffer(cmd, rf->meta_buf, rf->meta_dev_buf, 1, &c_meta);
+
+        if (rf->light_count > 0u) {
+            VkBufferCopy c_lgt = { 0, 0, (VkDeviceSize)rf->light_count * sizeof(RtLight) };
+            vkCmdCopyBuffer(cmd, rf->light_buf, rf->light_dev_buf, 1, &c_lgt);
+        }
+
+        VkMemoryBarrier mb_up = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb_up.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb_up.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb_up, 0, NULL, 0, NULL);
+    }
 
     /* 1. Build per-frame BLAS */
     VkAccelerationStructureGeometryKHR blas_geom = {
@@ -1388,7 +1456,7 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     blas_geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
     blas_geom.geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
     blas_geom.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    blas_geom.geometry.triangles.vertexData.deviceAddress = rf->pos_addr;
+    blas_geom.geometry.triangles.vertexData.deviceAddress = rf->pos_dev_addr;
     blas_geom.geometry.triangles.vertexStride = 3u * sizeof(float);
     blas_geom.geometry.triangles.maxVertex = rf->tri_count * 3u;
     blas_geom.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
@@ -1397,7 +1465,7 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
     };
     blas_bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    blas_bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    blas_bgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     blas_bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     blas_bgi.dstAccelerationStructure = rf->blas;
     blas_bgi.geometryCount = 1;
@@ -1451,6 +1519,11 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb_tlas, 0, NULL, 0, NULL);
 
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            ts_pool, ts_base + 1u);
+    }
+
     /* Ensure previous in-flight frame's temporal/denoise passes finished reading
      * shared g_rt_raw and g_rt_gbuf before this frame's rt_trace overwrites them. */
     rt_cmd_barrier_img(cmd, g_rt_raw.image,
@@ -1503,6 +1576,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     pc.params1[3] = (rf->light_count & 0xFFFFu) | (t_cs << 16);
     vkCmdPushConstants(cmd, g_pl_trace, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, gx, gy, 1);
+
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool, ts_base + 2u);
+    }
 
     rt_cmd_barrier_img(cmd, g_rt_raw.image,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -1562,6 +1639,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
                             0, 1, &rf->ds_temporal[cur_h], 0, NULL);
     vkCmdDispatch(cmd, gx, gy, 1);
 
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool, ts_base + 3u);
+    }
+
     rt_cmd_barrier_img(cmd, g_rt_hist[cur_h].image,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1588,6 +1669,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     vkCmdPushConstants(cmd, g_pl_denoise, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(cmd, gx, gy, 1);
 
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool, ts_base + 4u);
+    }
+
     rt_cmd_barrier_img(cmd, g_rt_tmp.image,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1603,6 +1688,10 @@ bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTr
     dpc.dims[2] = 2u;
     vkCmdPushConstants(cmd, g_pl_denoise, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(cmd, gx, gy, 1);
+
+    if (ts_pool != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool, ts_base + 5u);
+    }
 
     rt_cmd_barrier_img(cmd, g_rt_out.image,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1626,4 +1715,13 @@ uint32_t vk_rt_get_last_tri_count(void) {
 
 uint32_t vk_rt_get_last_light_count(void) {
     return g_last_light_cnt;
+}
+
+void vk_rt_get_resolution(uint32_t *out_w, uint32_t *out_h) {
+    if (out_w) *out_w = g_rt_ready ? g_rt_out.w : 0u;
+    if (out_h) *out_h = g_rt_ready ? g_rt_out.h : 0u;
+}
+
+double vk_rt_get_last_lights_cpu_ms(void) {
+    return g_last_lights_cpu_ms;
 }

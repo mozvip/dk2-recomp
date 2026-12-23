@@ -101,6 +101,40 @@ bool     vk_renderer_rt_is_supported(void);
 uint32_t vk_renderer_rt_get_tri_count(void);
 uint32_t vk_renderer_rt_get_light_count(void);
 
+typedef struct VkProfileStats {
+    bool     valid;
+    uint32_t swap_w;
+    uint32_t swap_h;
+    uint32_t msaa;
+    uint32_t rt_w;
+    uint32_t rt_h;
+    uint32_t rt_tris;
+    uint32_t rt_lights;
+    uint32_t rp3d_splits;
+    uint32_t tex_sync_uploads;
+    uint32_t hud_upload_kb;
+    /* GPU pass durations (ms) from Vulkan timestamp queries */
+    double   gpu_total_ms;
+    double   gpu_pass1_ms;
+    double   gpu_hud_copy_ms;
+    double   gpu_rt_as_ms;
+    double   gpu_rt_trace_ms;
+    double   gpu_rt_temporal_ms;
+    double   gpu_rt_denoise0_ms;
+    double   gpu_rt_denoise1_ms;
+    double   gpu_ssao_ms;
+    double   gpu_bloom_ms;
+    double   gpu_pass2_ms;
+    /* CPU sub-stage durations (ms) inside vk_renderer / vk_raytrace */
+    double   cpu_fence_wait_ms;
+    double   cpu_acquire_ms;
+    double   cpu_water_det_ms;
+    double   cpu_rt_push_ms;
+    double   cpu_rt_lights_ms;
+} VkProfileStats;
+
+void vk_renderer_get_profile_stats(VkProfileStats *out);
+
 /* Present the frame, optionally invoking an ImGui render callback inside the active render pass
  * and optionally saving a PPM screenshot. */
 typedef void (*VkOverlayRenderFn)(VkCommandBuffer cmd, void *user_data);

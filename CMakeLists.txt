@@ -36,28 +36,28 @@ add_custom_command(
     COMMENT "Compiling Vulkan post vertex shader"
 )
 add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_frag_spv.inc"
+    COMMAND ${GLSLC_EXECUTABLE} -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_depth_down.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_frag_spv.inc"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_depth_down.frag"
+    COMMENT "Compiling Vulkan depth downsample shader (1x depth)"
+)
+add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_ms_frag_spv.inc"
+    COMMAND ${GLSLC_EXECUTABLE} -mfmt=c -DUSE_MSAA_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_depth_down.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_ms_frag_spv.inc"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_depth_down.frag"
+    COMMENT "Compiling Vulkan depth downsample shader (MSAA depth)"
+)
+add_custom_command(
     OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_frag_spv.inc"
     COMMAND ${GLSLC_EXECUTABLE} -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_frag_spv.inc"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao.frag"
-    COMMENT "Compiling Vulkan SSAO shader (1x depth)"
-)
-add_custom_command(
-    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_ms_frag_spv.inc"
-    COMMAND ${GLSLC_EXECUTABLE} -mfmt=c -DUSE_MSAA_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_ms_frag_spv.inc"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao.frag"
-    COMMENT "Compiling Vulkan SSAO shader (MSAA depth)"
+    COMMENT "Compiling Vulkan SSAO shader"
 )
 add_custom_command(
     OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_frag_spv.inc"
     COMMAND ${GLSLC_EXECUTABLE} -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao_blur.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_frag_spv.inc"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao_blur.frag"
-    COMMENT "Compiling Vulkan SSAO blur shader (1x depth)"
-)
-add_custom_command(
-    OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_ms_frag_spv.inc"
-    COMMAND ${GLSLC_EXECUTABLE} -mfmt=c -DUSE_MSAA_DEPTH=1 "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao_blur.frag" -o "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_ms_frag_spv.inc"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/shaders/post_ssao_blur.frag"
-    COMMENT "Compiling Vulkan SSAO blur shader (MSAA depth)"
+    COMMENT "Compiling Vulkan SSAO blur shader"
 )
 add_custom_command(
     OUTPUT "${CMAKE_BINARY_DIR}/generated_shaders/post_bloom_frag_spv.inc"
@@ -130,10 +130,10 @@ add_executable(dk2_recomp
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_vert_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/dk2_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_fullscreen_vert_spv.inc"
+    "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_frag_spv.inc"
+    "${CMAKE_BINARY_DIR}/generated_shaders/post_depth_down_ms_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_frag_spv.inc"
-    "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_ms_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_frag_spv.inc"
-    "${CMAKE_BINARY_DIR}/generated_shaders/post_ssao_blur_ms_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_bloom_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/post_composite_frag_spv.inc"
     "${CMAKE_BINARY_DIR}/generated_shaders/rt_trace_comp_spv.inc"

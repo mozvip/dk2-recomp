@@ -1,32 +1,17 @@
 #version 450
 
-#ifdef USE_MSAA_DEPTH
-layout(set = 0, binding = 0) uniform sampler2DMS u_depth_ms;
-#else
-layout(set = 0, binding = 0) uniform sampler2D u_depth;
-#endif
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out float out_ao;
 
 layout(push_constant) uniform PC {
-    vec4 params0; // x=full_w, y=full_h, z=radius_px, w=bias
-    vec4 params1; // x=strength, y=unused, z=unused, w=unused
+    vec4 params0; // x=ao_w, y=ao_h, z=radius_px (full-res), w=bias
+    vec4 params1; // x=full_h, y=unused, z=unused, w=unused
 } pc;
 
-float fetch_depth(vec2 uv) {
-    ivec2 sz = ivec2(pc.params0.xy);
-    ivec2 p = clamp(ivec2(uv * pc.params0.xy), ivec2(0), sz - ivec2(1));
-#ifdef USE_MSAA_DEPTH
-    return texelFetch(u_depth_ms, p, 0).r;
-#else
-    return texelFetch(u_depth, p, 0).r;
-#endif
-}
-
-// Convert D3D perspective depth [0..1] to monotonic linear view distance
-float linearize_depth(float d) {
-    return 1.0 / max(1.0 - d * 0.9992, 0.0008);
+float fetch_z(ivec2 p, ivec2 sz) {
+    return texelFetch(u_lin_depth, clamp(p, ivec2(0), sz - ivec2(1)), 0).r;
 }
 
 // Interleaved gradient noise (Jimenez 2014) for flicker-free kernel rotation
@@ -47,22 +32,23 @@ const vec2 kOffsets[16] = vec2[16](
 );
 
 void main() {
-    float d0 = fetch_depth(v_uv);
-    // Sky / cleared background (depth >= 0.9995) gets no occlusion
-    if (d0 >= 0.9995 || d0 <= 0.0001) {
+    ivec2 sz  = ivec2(pc.params0.xy);
+    ivec2 pix = ivec2(gl_FragCoord.xy);
+    float z0  = fetch_z(pix, sz);
+    if (z0 <= 0.0) {
         out_ao = 1.0;
         return;
     }
 
-    float z0 = linearize_depth(d0);
-    vec2 inv_full = 1.0 / max(pc.params0.xy, vec2(1.0));
-
-    // Reconstruct approximate screen-space depth gradient to avoid self-occlusion on sloped walls/floors
-    float dz_dx = linearize_depth(fetch_depth(v_uv + vec2(inv_full.x * 2.0, 0.0))) - z0;
-    float dz_dy = linearize_depth(fetch_depth(v_uv + vec2(0.0, inv_full.y * 2.0))) - z0;
-    float dz_dx_l = z0 - linearize_depth(fetch_depth(v_uv - vec2(inv_full.x * 2.0, 0.0)));
-    float dz_dy_d = z0 - linearize_depth(fetch_depth(v_uv - vec2(0.0, inv_full.y * 2.0)));
-    // Pick the smaller-magnitude one-sided derivative to stay crisp across silhouettes
+    // Reconstruct screen-space linear depth gradient (+/-1 half-res px = +/-2 full-res px)
+    float zr = fetch_z(pix + ivec2( 1, 0), sz);
+    float zl = fetch_z(pix + ivec2(-1, 0), sz);
+    float zd = fetch_z(pix + ivec2( 0, 1), sz);
+    float zu = fetch_z(pix + ivec2( 0,-1), sz);
+    float dz_dx   = (zr > 0.0) ? (zr - z0) : 0.0;
+    float dz_dx_l = (zl > 0.0) ? (z0 - zl) : 0.0;
+    float dz_dy   = (zd > 0.0) ? (zd - z0) : 0.0;
+    float dz_dy_d = (zu > 0.0) ? (z0 - zu) : 0.0;
     float gx = (abs(dz_dx) < abs(dz_dx_l)) ? dz_dx : dz_dx_l;
     float gy = (abs(dz_dy) < abs(dz_dy_d)) ? dz_dy : dz_dy_d;
 
@@ -70,28 +56,25 @@ void main() {
     float ca = cos(angle), sa = sin(angle);
     mat2 rot = mat2(ca, -sa, sa, ca);
 
-    // Resolution-scaled screen-space sample radius (directly controlled by AO Radius slider)
-    float res_scale = max(pc.params0.y / 768.0, 0.5);
-    float radius_px = pc.params0.z * res_scale;
-    vec2 radius_uv = radius_px * inv_full;
-    float bias = pc.params0.w * z0;
-    float range_max = max(z0 * 0.65, 0.5);
+    // Resolution-scaled screen-space sample radius (in half-res texels)
+    float res_scale   = max(pc.params1.x / 768.0, 0.5);
+    float radius_half = pc.params0.z * res_scale * 0.5;
+    float bias        = pc.params0.w * z0;
+    float range_max   = max(z0 * 0.65, 0.5);
+    float inv_denom   = 1.0 / max(z0 * 0.06, 0.025);
 
     float occ = 0.0;
     for (int i = 0; i < 16; i++) {
-        vec2 off = rot * kOffsets[i];
-        vec2 suv = clamp(v_uv + off * radius_uv, vec2(0.001), vec2(0.999));
-        float ds = fetch_depth(suv);
-        float zs = linearize_depth(ds);
+        vec2 px_off = (rot * kOffsets[i]) * radius_half;
+        float zs = fetch_z(pix + ivec2(round(px_off)), sz);
+        if (zs <= 0.0) continue;
 
-        // Expected depth along the local tangent plane at sample offset
-        vec2 px_off = off * radius_px * 0.5;
         float z_plane = z0 + gx * px_off.x + gy * px_off.y;
         float diff = z_plane - zs;
 
         if (diff > bias && diff < range_max) {
             float falloff = 1.0 - smoothstep(range_max * 0.35, range_max, diff);
-            float contrib = clamp((diff - bias) / max(z0 * 0.06, 0.025), 0.0, 1.0);
+            float contrib = clamp((diff - bias) * inv_denom, 0.0, 1.0);
             occ += contrib * falloff;
         }
     }

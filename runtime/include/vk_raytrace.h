@@ -57,13 +57,18 @@ void vk_rt_push_emitter(uint32_t frame_idx, const VkDk2Vertex *tris, uint32_t ve
                         const float tex_avg_rgb[3]);
 
 /* Build per-frame BLAS + TLAS and dispatch multi-bounce path tracing + temporal SVGF + denoise.
+ * Optional ts_pool/ts_base records 6 GPU timestamps:
+ *   +0=start, +1=AS done, +2=trace done, +3=temporal done, +4=denoise0 done, +5=denoise1 done.
  * Returns true if RT output was updated this frame. */
-bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTraceParams *params);
+bool vk_rt_build_and_trace(VkCommandBuffer cmd, uint32_t frame_idx, const VkRtTraceParams *params,
+                           VkQueryPool ts_pool, uint32_t ts_base);
 
 /* Output image view (R16G16B16A16_SFLOAT) in SHADER_READ_ONLY_OPTIMAL. */
 VkImageView vk_rt_get_output_view(void);
 uint32_t    vk_rt_get_last_tri_count(void);
 uint32_t    vk_rt_get_last_light_count(void);
+void        vk_rt_get_resolution(uint32_t *out_w, uint32_t *out_h);
+double      vk_rt_get_last_lights_cpu_ms(void);
 
 #ifdef __cplusplus
 }

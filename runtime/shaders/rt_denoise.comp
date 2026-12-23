@@ -12,9 +12,73 @@ layout(push_constant) uniform RtDenoisePC {
 
 const float kKernel[3] = float[3](1.0, 0.6667, 0.25);
 
+shared vec4 s_col[12][12];
+shared vec4 s_gbuf[12][12];
+
 void main() {
-    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 sz  = ivec2(pc.dims.xy);
+    ivec2 pix   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz    = ivec2(pc.dims.xy);
+    int   step_px = int(max(pc.dims.z, 1u));
+
+    if (step_px == 1) {
+        // Cooperative load of 12x12 tile (8x8 workgroup + 2px apron) into shared memory
+        // Cuts global imageLoad traffic by ~11x for pass 0.
+        ivec2 tile_base = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+        uint  lid       = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+        for (uint idx = lid; idx < 144u; idx += 64u) {
+            int ly = int(idx / 12u);
+            int lx = int(idx - uint(ly) * 12u);
+            ivec2 sp = clamp(tile_base + ivec2(lx, ly), ivec2(0), sz - ivec2(1));
+            s_col[ly][lx]  = imageLoad(u_rt_raw,  sp);
+            s_gbuf[ly][lx] = imageLoad(u_rt_gbuf, sp);
+        }
+        barrier();
+
+        if (pix.x >= sz.x || pix.y >= sz.y) return;
+
+        int cx = int(gl_LocalInvocationID.x) + 2;
+        int cy = int(gl_LocalInvocationID.y) + 2;
+        vec4 c0 = s_col[cy][cx];
+        vec4 g0 = s_gbuf[cy][cx];
+
+        if (g0.w <= 0.0001) {
+            float miss_a = (pc.dims.w != 0u) ? 0.0 : 1.0;
+            imageStore(u_rt_out, pix, vec4(0.0, 0.0, 0.0, miss_a));
+            return;
+        }
+
+        vec3  n0 = g0.xyz;
+        float d0 = g0.w;
+        float inv_d_sigma = 1.0 / max(d0 * 0.08, 0.04);
+
+        vec4  sum  = c0;
+        float wsum = 1.0;
+
+        for (int dy = -2; dy <= 2; dy++) {
+            float wy = kKernel[abs(dy)];
+            for (int dx = -2; dx <= 2; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                vec4 gq = s_gbuf[cy + dy][cx + dx];
+                if (gq.w <= 0.0001) continue;
+
+                float ndot = max(dot(n0, gq.xyz), 0.0);
+                float n2   = ndot * ndot;
+                float n4   = n2 * n2;
+                float n8   = n4 * n4;
+                float w_n  = n8 * n8;
+                float dd   = (d0 - gq.w) * inv_d_sigma;
+                float w_d  = exp(-dd * dd);
+
+                float w = (wy * kKernel[abs(dx)]) * w_n * w_d;
+                sum  += s_col[cy + dy][cx + dx] * w;
+                wsum += w;
+            }
+        }
+
+        imageStore(u_rt_out, pix, sum / max(wsum, 1e-5));
+        return;
+    }
+
     if (pix.x >= sz.x || pix.y >= sz.y) return;
 
     vec4 c0 = imageLoad(u_rt_raw,  pix);
@@ -30,31 +94,28 @@ void main() {
     vec3  n0 = g0.xyz;
     float d0 = g0.w;
     float inv_d_sigma = 1.0 / max(d0 * 0.08, 0.04);
-    int   step_px = int(max(pc.dims.z, 1u));
 
-    vec4  sum  = (any(isnan(c0)) || any(isinf(c0))) ? vec4(0.0) : c0;
-    float wsum = (any(isnan(c0)) || any(isinf(c0))) ? 0.0 : 1.0;
+    vec4  sum  = c0;
+    float wsum = 1.0;
 
     for (int dy = -2; dy <= 2; dy++) {
+        float wy = kKernel[abs(dy)];
         for (int dx = -2; dx <= 2; dx++) {
             if (dx == 0 && dy == 0) continue;
             ivec2 q = clamp(pix + ivec2(dx, dy) * step_px, ivec2(0), sz - ivec2(1));
             vec4 gq = imageLoad(u_rt_gbuf, q);
             if (gq.w <= 0.0001) continue;
 
-            float w_sp = kKernel[abs(dx)] * kKernel[abs(dy)];
             float ndot = max(dot(n0, gq.xyz), 0.0);
             float n2   = ndot * ndot;
             float n4   = n2 * n2;
             float n8   = n4 * n4;
             float w_n  = n8 * n8;
-            float dd   = abs(d0 - gq.w) * inv_d_sigma;
+            float dd   = (d0 - gq.w) * inv_d_sigma;
             float w_d  = exp(-dd * dd);
 
             vec4 cq = imageLoad(u_rt_raw, q);
-            if (any(isnan(cq)) || any(isinf(cq))) continue;
-
-            float w = w_sp * w_n * w_d;
+            float w = (wy * kKernel[abs(dx)]) * w_n * w_d;
             sum  += cq * w;
             wsum += w;
         }

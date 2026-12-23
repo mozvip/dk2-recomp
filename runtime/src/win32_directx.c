@@ -1062,10 +1062,39 @@ static void present_guest_framebuffer(CpuState *c) {
         s_prof_log = (pe && pe[0] && atoi(pe) != 0) ? 1 : 0;
     }
     if (s_prof_log && (frame_num % 30) == 0) {
-        printf("[prof] f=%u total=%.2fms work=%.2fms | game=%.2f d3d=%.2f(%u draws) conv=%.2f up=%.2f clr=%.2f swap=%.2f\n",
+        printf("[prof] f=%u total=%.2fms work=%.2fms | game=%.2f d3d=%.2f(%u draws,%u tris,%u ups) conv=%.2f up=%.2f clr=%.2f swap=%.2f\n",
                frame_num, s_last_frame_ms, work_ms, game_cpu_ms, d3d_ms, g_stat_draw_calls,
+               g_stat_triangles, g_stat_tex_uploads,
                conv_ms, up_ms, g_last_fb_clear_ms, g_last_swap_ms);
+        if (vk_renderer_is_enabled()) {
+            VkProfileStats vp;
+            vk_renderer_get_profile_stats(&vp);
+            if (vp.valid) {
+                printf("[prof-vk] %ux%u %uxMSAA rt=%ux%u(tris=%u,lights=%u,pt=%d,spp=%d,bnc=%d) splits=%u syncUp=%u hudKB=%u\n"
+                       "          GPU(ms): total=%.2f | pass1=%.2f hudCopy=%.2f | rtAS=%.2f rtTrace=%.2f rtTemp=%.2f rtDen0=%.2f rtDen1=%.2f | ssao=%.2f bloom=%.2f pass2=%.2f\n"
+                       "          CPU-vk(ms): fenceWait=%.2f acquire=%.2f waterDet=%.2f rtPush=%.2f rtLights=%.2f\n",
+                       vp.swap_w, vp.swap_h, vp.msaa, vp.rt_w, vp.rt_h,
+                       vp.rt_tris, vp.rt_lights,
+                       g_recomp_cfg.vk_rt_full_pt ? 1 : 0, g_recomp_cfg.vk_rt_spp, g_recomp_cfg.vk_rt_bounces,
+                       vp.rp3d_splits, vp.tex_sync_uploads, vp.hud_upload_kb,
+                       vp.gpu_total_ms, vp.gpu_pass1_ms, vp.gpu_hud_copy_ms,
+                       vp.gpu_rt_as_ms, vp.gpu_rt_trace_ms, vp.gpu_rt_temporal_ms,
+                       vp.gpu_rt_denoise0_ms, vp.gpu_rt_denoise1_ms,
+                       vp.gpu_ssao_ms, vp.gpu_bloom_ms, vp.gpu_pass2_ms,
+                       vp.cpu_fence_wait_ms, vp.cpu_acquire_ms, vp.cpu_water_det_ms,
+                       vp.cpu_rt_push_ms, vp.cpu_rt_lights_ms);
+            }
+        }
         fflush(stdout);
+    }
+    static int s_exit_frame = -2;
+    if (s_exit_frame == -2) {
+        const char *xf = getenv("DK2_EXIT_FRAME");
+        s_exit_frame = (xf && xf[0]) ? atoi(xf) : -1;
+    }
+    if (s_exit_frame > 0 && (int)frame_num >= s_exit_frame) {
+        fflush(stdout);
+        exit(0);
     }
 
     RecompFrameStats stats;
@@ -1390,7 +1419,10 @@ bool win32_dispatch_com(CpuState *c, uint32_t target_va) {
                     {1920, 1200, 16}, {1920, 1200, 32},
                     {2560, 1080, 16}, {2560, 1080, 32},
                     {2560, 1440, 16}, {2560, 1440, 32},
+                    {2560, 1600, 16}, {2560, 1600, 32},
                     {3440, 1440, 16}, {3440, 1440, 32},
+                    {3840, 1600, 16}, {3840, 1600, 32},
+                    {3840, 2160, 16}, {3840, 2160, 32},
                 };
                 uint32_t desc_va = win32_guest_alloc(c, 124, true);
                 for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]) && cb_va; i++) {

@@ -247,6 +247,21 @@ extern "C" void recomp_config_init(void) {
     if ((v = std::getenv("DK2_PT")) && *v) {
         g_recomp_cfg.vk_rt_full_pt = (std::atoi(v) != 0);
     }
+    if ((v = std::getenv("DK2_RT_SPP")) && *v) {
+        int s = std::atoi(v);
+        if (s < 1) s = 1;
+        if (s > 8) s = 8;
+        g_recomp_cfg.vk_rt_spp = s;
+    }
+    if ((v = std::getenv("DK2_RT_BOUNCES")) && *v) {
+        int b = std::atoi(v);
+        if (b < 1) b = 1;
+        if (b > 4) b = 4;
+        g_recomp_cfg.vk_rt_bounces = b;
+    }
+    if ((v = std::getenv("DK2_RT_TEMPORAL")) && *v) {
+        g_recomp_cfg.vk_rt_temporal = (std::atoi(v) != 0);
+    }
     if ((v = std::getenv("DK2_BLOOM")) && *v) {
         g_recomp_cfg.vk_bloom_enabled = (std::atoi(v) != 0);
     }

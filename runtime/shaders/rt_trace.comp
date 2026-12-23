@@ -109,38 +109,40 @@ vec3 trace_single_light(vec3 P, vec3 N, RtLight L, inout uint seed) {
 // Unshadowed potential luminance of light L at (P, N) for importance sampling
 float light_weight(vec3 P, vec3 N, RtLight L) {
     vec3 to_l = L.pos_radius.xyz - P;
+    float plane_d = dot(N, to_l);
+    if (plane_d + L.pos_radius.w <= 0.001) return 0.0;
     float dist2 = dot(to_l, to_l);
     if (dist2 < 1e-4) return 0.0;
     float inv_d = inversesqrt(dist2);
-    float ndl = max(dot(N, to_l * inv_d), 0.0);
-    if (ndl <= 0.001) {
-        float plane_d = dot(N, to_l) + L.pos_radius.w;
-        if (plane_d <= 0.001) return 0.0;
-        ndl = clamp(plane_d * inv_d * 0.5, 0.01, 0.5);
-    }
+    float ndl = (plane_d > 0.001)
+        ? (plane_d * inv_d)
+        : clamp((plane_d + L.pos_radius.w) * inv_d * 0.5, 0.01, 0.5);
     float luma = dot(L.col_power.rgb, vec3(0.299, 0.587, 0.114));
     return luma * L.col_power.w * ndl / (1.0 + dist2 * 0.18);
 }
 
-// Primary NEE: deterministic Top-6 strongest lights + bounded RIS residual (zero light-selection strobing)
+// Primary NEE: deterministic Top-3 strongest lights + bounded RIS residual (zero light-selection strobing)
 vec3 eval_primary_direct_lights(vec3 P, vec3 N, uint light_count, uint spp, inout uint seed) {
     if (light_count == 0u) return vec3(0.0);
 
-    float inv_spp = 1.0 / float(spp);
-    if (light_count <= 6u) {
+    // Temporal SVGF accumulates across 8..12 frames, so 1 shadow ray per top light at spp<=2
+    // (scaling up at higher spp) gives crisp soft shadows at ~3.5x fewer shadow rays.
+    uint n_spp = (spp <= 2u) ? 1u : ((spp + 1u) >> 1u);
+    float inv_spp = 1.0 / float(n_spp);
+    if (light_count <= 3u) {
         vec3 sum = vec3(0.0);
         for (uint i = 0u; i < light_count; i++) {
             RtLight L = lights[i];
             if (light_weight(P, N, L) <= 1e-5) continue;
-            for (uint s = 0u; s < spp; s++) {
+            for (uint s = 0u; s < n_spp; s++) {
                 sum += trace_single_light(P, N, L, seed);
             }
         }
         return sum * inv_spp;
     }
 
-    uint  top_i[6] = uint[6](0u, 0u, 0u, 0u, 0u, 0u);
-    float top_w[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    uint  top_i[3] = uint[3](0u, 0u, 0u);
+    float top_w[3] = float[3](0.0, 0.0, 0.0);
     float rem_wsum = 0.0;
     uint  rem_i    = 0u;
     float rem_w    = 0.0;
@@ -149,11 +151,11 @@ vec3 eval_primary_direct_lights(vec3 P, vec3 N, uint light_count, uint spp, inou
         float w = light_weight(P, N, lights[i]);
         if (w <= 1e-5) continue;
 
-        if (w > top_w[5]) {
-            uint  ev_i = top_i[5];
-            float ev_w = top_w[5];
+        if (w > top_w[2]) {
+            uint  ev_i = top_i[2];
+            float ev_w = top_w[2];
 
-            int pos = 5;
+            int pos = 2;
             while (pos > 0 && w > top_w[pos - 1]) {
                 top_w[pos] = top_w[pos - 1];
                 top_i[pos] = top_i[pos - 1];
@@ -179,10 +181,10 @@ vec3 eval_primary_direct_lights(vec3 P, vec3 N, uint light_count, uint spp, inou
     }
 
     vec3 sum = vec3(0.0);
-    for (uint k = 0u; k < 6u; k++) {
+    for (uint k = 0u; k < 3u; k++) {
         if (top_w[k] > 1e-5) {
             RtLight L = lights[top_i[k]];
-            for (uint s = 0u; s < spp; s++) {
+            for (uint s = 0u; s < n_spp; s++) {
                 sum += trace_single_light(P, N, L, seed);
             }
         }
@@ -192,10 +194,10 @@ vec3 eval_primary_direct_lights(vec3 P, vec3 N, uint light_count, uint spp, inou
     if (rem_w > 1e-5) {
         vec3 rsum = vec3(0.0);
         RtLight rL = lights[rem_i];
-        for (uint s = 0u; s < spp; s++) {
+        for (uint s = 0u; s < n_spp; s++) {
             rsum += trace_single_light(P, N, rL, seed);
         }
-        sum += (rsum * inv_spp) * min(rem_wsum / rem_w, 3.0);
+        sum += (rsum * inv_spp) * min(rem_wsum / rem_w, 3.5);
     }
     return sum;
 }
@@ -232,6 +234,14 @@ void main() {
     float miss_a   = full_pt ? 0.0 : 1.0;
 
     if (fb_uv.x < 0.0 || fb_uv.x > 1.0 || fb_uv.y < 0.0 || fb_uv.y > 1.0 || tri_count == 0u) {
+        imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, miss_a));
+        imageStore(u_rt_gbuf, pix, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Early-out pixels completely occluded by 2D HUD/minimap/panels (discarded in post_composite)
+    vec4 scene_s = texture(u_scene, uv);
+    if (scene_s.a > 0.999) {
         imageStore(u_rt_raw,  pix, vec4(0.0, 0.0, 0.0, miss_a));
         imageStore(u_rt_gbuf, pix, vec4(0.0, 0.0, 0.0, 0.0));
         return;
@@ -285,7 +295,7 @@ void main() {
     uint seed = uint(pix.x) * 1973u ^ uint(pix.y) * 9277u ^ (pc.params1.y * 26699u + 911u);
 
     // Recover crisp HD textured albedo from resolved 3D scene for Full Path Tracing mode
-    vec3 scene_col = texture(u_scene, uv).rgb;
+    vec3 scene_col = scene_s.rgb;
     vec3 hit_vcol  = clamp(hit_lit / max(hit_albedo, vec3(0.06)), vec3(0.06), vec3(2.0));
     vec3 hd_albedo = clamp(scene_col / max(hit_vcol, vec3(0.08)), vec3(0.03), vec3(1.25));
 
@@ -367,9 +377,15 @@ void main() {
 
                 gi_sum += throughput * bounce_rad;
 
-                // Energy-conserving throughput update for next bounce
+                // Energy-conserving throughput update + unbiased Russian Roulette for deeper bounces
                 throughput *= balb * 0.85;
-                if (max(throughput.r, max(throughput.g, throughput.b)) < 0.03) break;
+                float max_tp = max(throughput.r, max(throughput.g, throughput.b));
+                if (max_tp < 0.03) break;
+                if (b >= 1u) {
+                    float rr_p = clamp(max_tp, 0.15, 0.92);
+                    if (rand01(seed) > rr_p) break;
+                    throughput /= rr_p;
+                }
 
                 cur_P = bP;
                 cur_N = bN;
@@ -381,10 +397,12 @@ void main() {
     float ao = clamp(1.0 - (ao_occ * inv_spp) * 1.15, 0.0, 1.0);
     vec3  gi = clamp((gi_sum * inv_spp) * pc.params0.y * 0.48, vec3(0.0), vec3(4.0));
 
-    // 4. Hardware Ray-Traced Reflections (water + Fresnel stone/metal)
+    // 4. Hardware Ray-Traced Reflections (water + grazing Fresnel stone/metal)
     if (pc.params0.z > 0.001 && !is_emissive) {
         vec3 V = -ray_dir;
         float ndv = clamp(dot(N0, V), 0.0, 1.0);
+        // Skip reflection rays on near-perpendicular matte stone/dirt where Fresnel < ~4%
+        if (is_water || (1.0 - ndv) > 0.35) {
         vec3 N_refl = N0;
         if (is_water) {
             // World-space horizontal tangent-plane ripples (axis-agnostic, calm subterranean speed)
@@ -428,6 +446,7 @@ void main() {
                 float fade = 1.0 / (1.0 + (rt_d / max(gi_max_t, 0.5)) * 0.40);
                 refl_sum = clamp(rlit * fresnel * fade * pc.params0.z, vec3(0.0), vec3(4.0));
             }
+        }
         }
     }
 
